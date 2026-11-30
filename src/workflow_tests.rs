@@ -36,7 +36,8 @@ fn fixture() -> Result<(tempfile::TempDir, ProjectConfig, CommitId)> {
     script(&repo.join("check.sh"), "cat payload.txt >> \"$MARKER\"")?;
     let commit = record_commit(&repo)?;
     let project = ProjectConfig { repo, state:paths.root.clone(), queue:QueueMode::Repository, workflow:Workflow {
-        fix:None, analyze:None, repair:None, check:crate::workflow::WorkflowCommand { program:"check.sh".into(), args:Vec::new(),
+        fix:None, amend_fix:false, analyze:None, repair:None, max_auto_repairs:1, amend_repair:false,
+        check:crate::workflow::WorkflowCommand { program:"check.sh".into(), args:Vec::new(),
             timeout_seconds:Some(10), env:BTreeMap::from([("MARKER".into(),
                 paths.root.join("observed").display().to_string())]) },
         prepare:None, deploy:None, batch:None, integration:None, parameters:json!({"suite":"fixture"}),
@@ -412,14 +413,59 @@ fn automatic_edits_create_a_retained_telete_child_checked_and_deployed_as_source
 }
 
 #[test]
-fn unchanged_automatic_edits_do_not_create_empty_commits() -> Result<()> {
-    let (_temporary, mut project, original) = fixture()?;
-    automatic_edits(&mut project, "printf generated > build-output");
+fn amend_fix_preserves_submitted_history_and_uses_the_retained_replacement() -> Result<()> {
+    let (_temporary, mut project, base) = fixture()?;
+    let repo = git2::Repository::open(&project.repo)?;
+    fs::write(project.repo.join("payload.txt"), "submitted change\n")?;
+    let original = crate::test_support::record(&repo, &["payload.txt"], "Subject\n\nBody\n")?;
+    project.workflow.amend_fix = true;
+    project.workflow.fix = Some(fixture_command("stage_fix", []));
+    let context_path = project.state.join("source.json");
+    project.workflow.check = fixture_command(
+        "observe_fix",
+        [("MARKER".into(), context_path.display().to_string())],
+    );
     let (paths, id) = enqueue(&project, "HEAD")?;
     let completion = finish_run(&paths, &id)?;
     assert_eq!(completion["phase"], "succeeded");
-    assert_eq!(completion["resulting_commit"], original.0);
-    assert_eq!(git::commit(&paths, &project.repo, &git::result_ref(&id)?)?, original);
+    assert_eq!(completion["commit"], original.to_string());
+    let result_ref = git::result_ref(&id)?;
+    let submitted = repo.find_commit(original)?;
+    let amended = repo.revparse_single(&result_ref)?.peel_to_commit()?;
+    assert_ne!(amended.id(), original);
+    assert_eq!(amended.parent_ids().collect::<Vec<_>>(), [git2::Oid::from_str(&base.0)?]);
+    assert_eq!(amended.message_raw_bytes(), submitted.message_raw_bytes());
+    assert_eq!(amended.author().name_bytes(), submitted.author().name_bytes());
+    assert_eq!(amended.author().email_bytes(), submitted.author().email_bytes());
+    assert_eq!(amended.author().when(), submitted.author().when());
+    assert_eq!(amended.committer().name()?, "Telete");
+    assert_eq!(amended.committer().email()?, "telete@localhost");
+    let tree = amended.tree()?;
+    let payload = tree.get_path(Path::new("payload.txt"))?;
+    assert_eq!(repo.find_blob(payload.id())?.content(), b"corrected source\n");
+    assert!(tree.get_path(Path::new("build-output")).is_err());
+    assert_eq!(repo.head()?.peel_to_commit()?.id(), original);
+    assert_eq!(completion["resulting_commit"], amended.id().to_string());
+    assert_eq!(completion["result_ref"], result_ref);
+    assert!(!paths.job(&id).exists());
+    let context: Value = serde_json::from_slice(&fs::read(context_path)?)?;
+    assert_eq!(context["source"]["commit"], amended.id().to_string());
+    assert_eq!(context["source"]["submitted_commit"], original.to_string());
+    Ok(())
+}
+
+#[test]
+fn unchanged_automatic_edits_do_not_create_empty_commits() -> Result<()> {
+    for amend_fix in [false, true] {
+        let (_temporary, mut project, original) = fixture()?;
+        project.workflow.amend_fix = amend_fix;
+        automatic_edits(&mut project, "printf generated > build-output");
+        let (paths, id) = enqueue(&project, "HEAD")?;
+        let completion = finish_run(&paths, &id)?;
+        assert_eq!(completion["phase"], "succeeded");
+        assert_eq!(completion["resulting_commit"], original.0);
+        assert_eq!(git::commit(&paths, &project.repo, &git::result_ref(&id)?)?, original);
+    }
     Ok(())
 }
 
@@ -515,6 +561,7 @@ fn analysis_findings_release_the_queue_and_repairs_skip_analysis() -> Result<()>
     worker_once(&paths)?;
     let waiting = status(&paths, Some(&id))?;
     assert_eq!(waiting["phase"], "awaiting_repair");
+    assert_eq!(waiting["automatic_repair"]["unavailable"], "not_configured");
     assert_eq!(waiting["analyzed_commit"], original.0);
     assert_eq!(waiting["runs"][0]["result"]["exit_code"], 1);
     assert_eq!(status(&paths, None)?["awaiting_repair"][0]["id"], id);
@@ -670,6 +717,115 @@ fn automatic_repair_consumes_failed_check_output_and_rechecks_its_commit() -> Re
 }
 
 #[test]
+fn amend_repair_replaces_the_failed_source_independently_of_amend_fix() -> Result<()> {
+    for amend_fix in [false, true] {
+        let (_temporary, mut project, original) = fixture()?;
+        project.workflow.amend_fix = amend_fix;
+        project.workflow.amend_repair = true;
+        automatic_edits(&mut project, "printf 'still broken\\n' > payload.txt; printf fixed >> check.sh");
+        automatic_check_repair(&mut project, "done");
+        let (paths, id) = enqueue(&project, "HEAD")?;
+        assert_eq!(worker_once(&paths)?["phase"], "fixing");
+        let fixed = worker_once(&paths)?;
+        let fixed_sha = fixed["resulting_commit"].as_str().context("fixed commit")?;
+        let completion = finish_run(&paths, &id)?;
+        assert_eq!(completion["phase"], "succeeded");
+        assert_eq!(completion["commit"], original.0);
+
+        let repo = git2::Repository::open(&project.repo)?;
+        let result = repo.revparse_single(&git::result_ref(&id)?)?.peel_to_commit()?;
+        let parent_ids = result.parent_ids().collect::<Vec<_>>();
+        if amend_fix {
+            assert!(parent_ids.is_empty());
+        } else {
+            assert_eq!(parent_ids, [git2::Oid::from_str(&original.0)?]);
+        }
+        let accepted_sha = completion["repaired_commit"].as_str().context("accepted repair")?;
+        assert_ne!(accepted_sha, result.id().to_string());
+        let accepted = repo.find_commit(git2::Oid::from_str(accepted_sha)?)?;
+        assert_eq!(accepted.parent_id(0)?.to_string(), fixed_sha);
+        assert_eq!(accepted.tree_id(), result.tree_id());
+        assert_eq!(completion["resulting_commit"], result.id().to_string());
+        let check = result.tree()?.get_path(Path::new("check.sh"))?;
+        assert!(repo.find_blob(check.id())?.content().ends_with(b"fixed"));
+        assert_eq!(fs::read_to_string(paths.root.join("observed"))?, "done\n");
+        assert_eq!(fs::read_to_string(paths.root.join("repair-attempts"))?, "repair");
+    }
+    Ok(())
+}
+
+#[test]
+fn identical_repair_tree_gets_a_fresh_check_of_the_same_commit() -> Result<()> {
+    let (_temporary, mut project, original) = fixture()?;
+    project.workflow.amend_repair = true;
+    project.workflow.analyze = Some(crate::workflow::WorkflowCommand {
+        program: "/usr/bin/true".into(), args: vec![], env: BTreeMap::new(), timeout_seconds: Some(10),
+    });
+    project.workflow.check.program = "/bin/sh".into();
+    project.workflow.check.args = vec!["-c".into(),
+        "if [ -f \"$MARKER\" ]; then printf second >> \"$MARKER\"; else printf first > \"$MARKER\"; exit 1; fi".into()];
+    let (paths, id) = enqueue(&project, "HEAD")?;
+    worker_once(&paths)?;
+    worker_once(&paths)?;
+    assert_eq!(worker_once(&paths)?["phase"], "awaiting_repair");
+    let accepted = record_commit(&project.repo)?;
+    let queued = repair(&paths, &project.repo, &id, &accepted.0)?;
+    assert_eq!(queued["repaired_commit"], accepted.0);
+    assert_eq!(queued["resulting_commit"], original.0);
+    assert_eq!(queued["stages"][2]["status"], "pending");
+    assert_eq!(finish_run(&paths, &id)?["phase"], "succeeded");
+    assert_eq!(fs::read_to_string(paths.root.join("observed"))?, "firstsecond");
+    Ok(())
+}
+
+#[test]
+fn subsequent_manual_repair_uses_the_amended_result_as_its_base() -> Result<()> {
+    let (_temporary, mut project, original) = fixture()?;
+    project.workflow.amend_repair = true;
+    project.workflow.analyze = Some(crate::workflow::WorkflowCommand {
+        program: "/usr/bin/false".into(), args: vec![], env: BTreeMap::new(), timeout_seconds: Some(10),
+    });
+    project.workflow.check.program = "/bin/sh".into();
+    project.workflow.check.args = vec!["-c".into(), "test \"$(cat payload.txt)\" = done".into()];
+    let (paths, id) = enqueue(&project, "HEAD")?;
+    worker_once(&paths)?;
+    assert_eq!(worker_once(&paths)?["phase"], "awaiting_repair");
+
+    fs::write(project.repo.join("payload.txt"), "still broken\n")?;
+    let first = record_commit(&project.repo)?;
+    let receipt = repair(&paths, &project.repo, &id, &first.0)?;
+    assert_eq!(receipt["phase"], "queued");
+    assert_eq!(receipt["repaired_commit"], first.0);
+    let result = receipt["resulting_commit"].as_str().context("amended repair")?;
+    assert_ne!(result, first.0);
+    worker_once(&paths)?;
+    let waiting = worker_once(&paths)?;
+    assert_eq!(waiting["phase"], "awaiting_repair");
+    assert_eq!(waiting["analyzed_commit"], original.0);
+    assert_eq!(waiting["runs"][1]["commit"], result);
+
+    fs::write(project.repo.join("payload.txt"), "done\n")?;
+    let stale_base = record_commit(&project.repo)?;
+    assert!(repair(&paths, &project.repo, &id, &stale_base.0).is_err());
+    let repo = git2::Repository::open(&project.repo)?;
+    let revised = repo.revparse_single(&git::result_ref(&id)?)?;
+    repo.checkout_tree(&revised, None)?;
+    repo.set_head_detached(revised.id())?;
+    fs::write(project.repo.join("payload.txt"), "done\n")?;
+    let second = record_commit(&project.repo)?;
+    assert_eq!(repair(&paths, &project.repo, &id, &second.0)?["phase"], "queued");
+    let completion = finish_run(&paths, &id)?;
+    assert_eq!(completion["phase"], "succeeded");
+    assert_eq!(completion["analyzed_commit"], original.0);
+    assert_eq!(completion["repaired_commit"], second.0);
+    let result = repo.revparse_single(&git::result_ref(&id)?)?.peel_to_commit()?;
+    assert_ne!(result.id().to_string(), second.0);
+    assert_eq!(result.parent_count(), 0);
+    assert_eq!(completion["resulting_commit"], result.id().to_string());
+    Ok(())
+}
+
+#[test]
 fn automatic_repair_runs_once_before_a_failed_recheck_waits_for_manual_repair() -> Result<()> {
     let (_temporary, mut project, original) = fixture()?;
     automatic_check_repair(&mut project, "still broken");
@@ -708,39 +864,138 @@ fn automatic_repair_runs_once_before_a_failed_recheck_waits_for_manual_repair() 
 }
 
 #[test]
-fn recovery_finishes_an_automatic_repair_handoff_without_rerunning_the_command() -> Result<()> {
+fn automatic_repairs_share_the_limit_between_analysis_and_checks_at_the_same_sha() -> Result<()> {
+    let (_temporary, mut project, original) = fixture()?;
+    automatic_check_repair(&mut project, "selected source");
+    project.workflow.amend_repair = true;
+    project.workflow.max_auto_repairs = 2;
+    project.workflow.analyze = Some(crate::workflow::WorkflowCommand {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "printf stdout; printf stderr >&2; exit 7".into(),
+        ],
+        env: BTreeMap::new(),
+        timeout_seconds: Some(10),
+    });
+    let (paths, id) = enqueue(&project, "HEAD")?;
+    for _ in 0..12 {
+        if worker_once(&paths)?["phase"] == "awaiting_repair" {
+            break;
+        }
+    }
+    let waiting = status(&paths, Some(&id))?;
+    assert_eq!(waiting["phase"], "awaiting_repair", "{waiting:#}");
+    assert_eq!(waiting["next_action"], "repair");
+    assert_eq!(waiting["automatic_repair"]["used"], 2);
+    assert_eq!(waiting["automatic_repair"]["limit"], 2);
+    assert_eq!(
+        waiting["automatic_repair"]["unavailable"],
+        "limit_exhausted"
+    );
+    assert_eq!(waiting["analyzed_commit"], original.0);
+    assert_eq!(waiting["resulting_commit"], original.0);
+    assert_eq!(
+        git::commit(&paths, &project.repo, &git::result_ref(&id)?)?,
+        original
+    );
+    let runs = waiting["runs"].as_array().context("recorded commands")?;
+    let stages = runs
+        .iter()
+        .filter_map(|run| run["stage"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(stages, ["analyze", "repair", "check", "repair", "check"]);
+    assert!(runs.iter().all(|run| run["commit"] == original.0));
+    assert_ne!(runs[1]["operation"], runs[3]["operation"]);
+    assert_ne!(runs[2]["operation"], runs[4]["operation"]);
+    assert!(Store::open(&paths.root)?.active()?.is_none());
+
+    fs::write(project.repo.join("payload.txt"), "still broken\n")?;
+    let manual = record_commit(&project.repo)?;
+    repair(&paths, &project.repo, &id, &manual.0)?;
+    worker_once(&paths)?;
+    let waiting = worker_once(&paths)?;
+    assert_eq!(waiting["phase"], "awaiting_repair");
+    assert_eq!(waiting["automatic_repair"]["used"], 2);
+    assert_eq!(
+        fs::read_to_string(paths.root.join("repair-attempts"))?,
+        "repairrepair"
+    );
+    Ok(())
+}
+
+#[test]
+fn zero_automatic_repairs_sends_the_first_failed_check_to_manual_repair() -> Result<()> {
     let (_temporary, mut project, original) = fixture()?;
     automatic_check_repair(&mut project, "done");
+    project.workflow.max_auto_repairs = 0;
     let (paths, id) = enqueue(&project, "HEAD")?;
     worker_once(&paths)?;
-    assert_eq!(worker_once(&paths)?["phase"], "repairing");
-    assert_eq!(worker_once(&paths)?["phase"], "queued");
-    let store = Store::open(&paths.root)?;
-    let mut job = store.job(&id)?;
-    let repaired = job.repaired_commit.clone().context("selected repair commit")?;
-    let run = job.runs.pop().context("repair execution")?;
-    assert_eq!(run.stage, "repair");
+    let waiting = worker_once(&paths)?;
+    assert_eq!(waiting["phase"], "awaiting_repair");
+    assert_eq!(waiting["automatic_repair"]["used"], 0);
+    assert_eq!(waiting["automatic_repair"]["limit"], 0);
+    assert_eq!(
+        waiting["automatic_repair"]["unavailable"],
+        "limit_exhausted"
+    );
+    assert_eq!(waiting["runs"][0]["commit"], original.0);
+    assert!(!paths.root.join("repair-attempts").exists());
 
-    // Recreate a stop after retaining the selected commit and before saving the handoff.
-    job.phase = Phase::Blocked;
-    job.stopped_phase = Some(Phase::Repairing);
-    job.unresolved = true;
-    job.resulting_commit = Some(original.clone());
-    job.operation = Some(Operation {
-        phase: Phase::Repairing,
-        name: run.operation.clone(),
-        commit: original,
-        result: paths.job(&id).join(format!("{}.json", run.operation)),
-        started: run.stamp,
-    });
-    store.save(&mut job)?;
-    fs::write(paths.job(&id).join("worktree/payload.txt"), "partial reset\n")?;
+    fs::write(project.repo.join("payload.txt"), "done\n")?;
+    let manual = record_commit(&project.repo)?;
+    repair(&paths, &project.repo, &id, &manual.0)?;
+    assert_eq!(finish_run(&paths, &id)?["phase"], "succeeded");
+    assert!(!paths.root.join("repair-attempts").exists());
+    Ok(())
+}
 
-    recover(&paths, &id)?;
-    let completion = finish_run(&paths, &id)?;
-    assert_eq!(completion["phase"], "succeeded");
-    assert_eq!(completion["repaired_commit"], repaired.0);
-    assert_eq!(fs::read_to_string(paths.root.join("repair-attempts"))?, "repair");
-    assert_eq!(fs::read_to_string(paths.root.join("observed"))?, "done\n");
+#[test]
+fn recovery_finishes_an_automatic_repair_handoff_without_rerunning_the_command() -> Result<()> {
+    for amend_repair in [false, true] {
+        let (_temporary, mut project, original) = fixture()?;
+        project.workflow.amend_repair = amend_repair;
+        automatic_check_repair(&mut project, "done");
+        let (paths, id) = enqueue(&project, "HEAD")?;
+        worker_once(&paths)?;
+        assert_eq!(worker_once(&paths)?["phase"], "repairing");
+        assert_eq!(worker_once(&paths)?["phase"], "queued");
+        let store = Store::open(&paths.root)?;
+        let mut job = store.job(&id)?;
+        let repaired = job.repaired_commit.clone().context("selected repair commit")?;
+        let result = job.resulting_commit.clone().context("repair result")?;
+        assert_eq!(repaired != result, amend_repair);
+        let run = job.runs.pop().context("repair execution")?;
+        assert_eq!(run.stage, "repair");
+
+        // Recreate a stop during checkout reset, before saving the completed handoff.
+        job.phase = Phase::Blocked;
+        job.stopped_phase = Some(Phase::Repairing);
+        job.unresolved = true;
+        job.resulting_commit = Some(original.clone());
+        if amend_repair {
+            job.repaired_commit = None;
+            job.repair_handoff = Some(RepairHandoff { input: repaired.clone(), result: result.clone() });
+        }
+        job.operation = Some(Operation {
+            phase: Phase::Repairing,
+            name: run.operation.clone(),
+            commit: original,
+            result: paths.job(&id).join(format!("{}.json", run.operation)),
+            started: run.stamp,
+        });
+        store.save(&mut job)?;
+        fs::write(paths.job(&id).join("worktree/payload.txt"), "partial reset\n")?;
+
+        assert_eq!(status(&paths, Some(&id))?["automatic_repair"]["used"], 1);
+        recover(&paths, &id)?;
+        assert_eq!(status(&paths, Some(&id))?["automatic_repair"]["used"], 1);
+        let completion = finish_run(&paths, &id)?;
+        assert_eq!(completion["phase"], "succeeded");
+        assert_eq!(completion["repaired_commit"], repaired.0);
+        assert_eq!(completion["resulting_commit"], result.0);
+        assert_eq!(fs::read_to_string(paths.root.join("repair-attempts"))?, "repair");
+        assert_eq!(fs::read_to_string(paths.root.join("observed"))?, "done\n");
+    }
     Ok(())
 }

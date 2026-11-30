@@ -30,6 +30,7 @@ fn batch_workflow(project: &mut ProjectConfig, base: &CommitId) {
         merge_repair: None,
         check: None,
         repair: None,
+        max_auto_repairs: 1,
     });
     project.workflow.prepare = Some(batch_python(
         "import json,os,pathlib; c=json.load(open(os.environ['TELETE_CONTEXT'])); open(os.environ['PREPARED'],'a').write(c['source']['commit']+'\\n'); pathlib.Path(c['outputs']['directory'],'artifact').write_text(c['source']['commit'])",
@@ -185,6 +186,87 @@ if pathlib.Path('change-a.txt').exists() and pathlib.Path('change-b.txt').exists
     let deployments = batch_records(&paths.root.join("deployed.jsonl"))?;
     assert_eq!(deployments.len(), 1);
     assert_eq!(deployments[0]["context"]["source"]["commit"], released.0);
+    Ok(())
+}
+
+#[test]
+fn combined_release_repair_rechecks_until_success_or_its_own_limit() -> Result<()> {
+    for (limit, phase) in [(2, "succeeded"), (1, "failed"), (0, "failed")] {
+        let (_temporary, mut project, base) = fixture()?;
+        batch_workflow(&mut project, &base);
+        project.workflow.max_auto_repairs = 0;
+        let batch = project.workflow.batch.as_mut().context("batch")?;
+        batch.max_auto_repairs = limit;
+        batch.check = Some(batch_python(
+            r"
+import json, os, pathlib, sys
+context = json.load(open(os.environ['TELETE_CONTEXT']))
+candidates = pathlib.Path(os.environ['CANDIDATES'])
+with candidates.open('a') as log:
+    log.write(json.dumps(context['source']['commit']) + '\n')
+if len(candidates.read_text().splitlines()) < 3:
+    sys.stdout.write('stdout')
+    sys.stderr.write('stderr')
+    sys.exit(1)
+",
+            vec![("CANDIDATES", project.state.join("candidates.jsonl"))],
+        ));
+        let attempts = project.state.join("attempts");
+        batch.repair = Some(fixture_command(
+            "repair",
+            [
+                ("ATTEMPTS".into(), attempts.display().to_string()),
+                (
+                    "DIAGNOSTICS".into(),
+                    project.state.join("diagnostics").display().to_string(),
+                ),
+                ("REPLACEMENT".into(), "candidate repair".into()),
+            ],
+        ));
+        let (paths, id) = enqueue(&project, &base.0)?;
+        let finished = batch_finish(&paths, &id)?;
+        assert_eq!(finished["phase"], phase, "{finished:#}");
+        let candidates = batch_records(&paths.root.join("candidates.jsonl"))?;
+        assert_eq!(candidates.len(), limit as usize + 1);
+        let last = candidates.last().context("last checked candidate")?;
+        assert_eq!(&finished["release_commit"], last);
+        for pair in candidates.windows(2) {
+            let before = CommitId::new(pair[0].as_str().context("candidate before repair")?)?;
+            let after = CommitId::new(pair[1].as_str().context("candidate after repair")?)?;
+            assert_ne!(before, after);
+            batch_contains(&project.repo, &after, &before)?;
+        }
+        if limit == 0 {
+            assert!(!attempts.exists());
+        } else {
+            assert_eq!(
+                fs::read_to_string(attempts)?,
+                "repair".repeat(limit as usize)
+            );
+        }
+        if phase == "failed" {
+            let release = &finished["release"];
+            assert_eq!(release["automatic_repair"]["used"], limit);
+            assert_eq!(release["automatic_repair"]["limit"], limit);
+            assert_eq!(
+                release["automatic_repair"]["unavailable"],
+                "limit_exhausted"
+            );
+            assert_eq!(release["failure"]["stage"], "release_check");
+            assert!(
+                release["failure"]["reason"]
+                    .as_str()
+                    .context("failure reason")?
+                    .contains("exhausted")
+            );
+            assert!(!paths.root.join("prepared").exists());
+        } else {
+            assert_eq!(
+                fs::read_to_string(paths.root.join("prepared"))?.trim(),
+                last.as_str().context("candidate SHA")?
+            );
+        }
+    }
     Ok(())
 }
 
@@ -972,10 +1054,14 @@ if pathlib.Path('payload.txt').read_text() != 'done\n':
     store.save(&mut job)?;
 
     assert!(recover(&paths, &id).is_err());
-    assert_eq!(worker_once(&paths)?["phase"], "blocked");
+    let blocked = worker_once(&paths)?;
+    assert_eq!(blocked["phase"], "blocked");
+    assert_eq!(blocked["release"]["automatic_repair"]["used"], 1);
     assert!(!paths.root.join("prepared").exists());
     store::atomic_bytes(&completion_path, &completion)?;
-    assert_eq!(recover(&paths, &id)?["phase"], "checking_release");
+    let recovered = recover(&paths, &id)?;
+    assert_eq!(recovered["phase"], "checking_release");
+    assert_eq!(recovered["release"]["automatic_repair"]["used"], 1);
     assert_eq!(store.job(&id)?.release_commit, Some(repaired.clone()));
     let finished = batch_finish(&paths, &id)?;
     assert_eq!(finished["phase"], "succeeded");
@@ -992,23 +1078,52 @@ fn release_batch_rechecks_the_candidate_after_the_destination_moves() -> Result<
         mode: crate::workflow::IntegrationMode::Manual,
         ..Default::default()
     });
-    project.workflow.batch.as_mut().context("batch")?.check = Some(batch_python(
-        r"import json,os; c=json.load(open(os.environ['TELETE_CONTEXT'])); open(os.environ['CANDIDATE_LOG'],'a').write(c['source']['commit']+'\n')",
+    let batch = project.workflow.batch.as_mut().context("batch")?;
+    batch.check = Some(batch_python(
+        r"
+import json, os, pathlib, sys
+context = json.load(open(os.environ['TELETE_CONTEXT']))
+with open(os.environ['CANDIDATE_LOG'], 'a') as log:
+    log.write(context['source']['commit'] + '\n')
+if pathlib.Path('payload.txt').read_text() != 'done\n':
+    sys.stdout.write('stdout')
+    sys.stderr.write('stderr')
+    sys.exit(1)
+",
         vec![("CANDIDATE_LOG", project.state.join("candidate-log"))],
+    ));
+    let attempts = project.state.join("attempts");
+    batch.repair = Some(fixture_command(
+        "repair",
+        [
+            ("ATTEMPTS".into(), attempts.display().to_string()),
+            (
+                "DIAGNOSTICS".into(),
+                project.state.join("diagnostics").display().to_string(),
+            ),
+            ("REPLACEMENT".into(), "done".into()),
+        ],
     ));
     let source = batch_branch(&project, &base, "change")?;
     let (paths, id) = enqueue(&project, &source.0)?;
     batch_freeze(&paths, &id)?;
-    worker_once(&paths)?;
-    worker_once(&paths)?;
+    assert_eq!(worker_once(&paths)?["phase"], "checking_release");
+    assert_eq!(worker_once(&paths)?["phase"], "repairing_release");
+    assert_eq!(worker_once(&paths)?["phase"], "checking_release");
+    assert_eq!(worker_once(&paths)?["phase"], "preparing");
     let waiting = worker_once(&paths)?;
     assert_eq!(waiting["phase"], "waiting_merge");
+    assert_eq!(waiting["release"]["automatic_repair"]["used"], 1);
 
     crate::test_support::switch(&project.repo, "main")?;
     fs::write(project.repo.join("advanced.txt"), "unrelated change\n")?;
     let advanced = record_commit(&project.repo)?;
     merge(&paths, &id)?;
-    assert_eq!(worker_once(&paths)?["phase"], "composing");
+    let composing = worker_once(&paths)?;
+    assert_eq!(composing["phase"], "composing");
+    assert_eq!(composing["release"]["automatic_repair"]["used"], 0);
+    assert_eq!(worker_once(&paths)?["phase"], "checking_release");
+    assert_eq!(worker_once(&paths)?["phase"], "repairing_release");
     assert_eq!(worker_once(&paths)?["phase"], "checking_release");
     assert_eq!(worker_once(&paths)?["phase"], "preparing");
     let recomposed = worker_once(&paths)?;
@@ -1021,9 +1136,10 @@ fn release_batch_rechecks_the_candidate_after_the_destination_moves() -> Result<
     merge(&paths, &id)?;
     assert_eq!(batch_finish(&paths, &id)?["phase"], "succeeded");
     let checks = fs::read_to_string(paths.root.join("candidate-log"))?;
-    assert_eq!(
-        checks.lines().collect::<Vec<_>>(),
-        [waiting["release_commit"].as_str().context("first release")?, &candidate.0]
-    );
+    let checks = checks.lines().collect::<Vec<_>>();
+    assert_eq!(checks.len(), 4);
+    assert_eq!(checks[1], waiting["release_commit"]);
+    assert_eq!(checks[3], candidate.0);
+    assert_eq!(fs::read_to_string(attempts)?, "repairrepair");
     Ok(())
 }

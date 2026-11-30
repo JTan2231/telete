@@ -12,7 +12,7 @@ use crate::git;
 use crate::model::{CommitId, JobId};
 use crate::paths::Paths;
 use crate::shared_queue::{Candidate, Queue, Slot};
-use crate::store::{self, Cleanup, Config, Job, Operation, Phase, Store};
+use crate::store::{self, Cleanup, Config, Job, Operation, Phase, RepairHandoff, Store};
 use crate::workflow::{ProjectConfig, QueueMode, StageRun, Workflow};
 
 #[path = "batch_manager.rs"]
@@ -159,6 +159,7 @@ fn new_job(id: JobId, commit: CommitId, workflow: Workflow) -> Job {
         resulting_commit: None,
         analyzed_commit: None,
         repaired_commit: None,
+        repair_handoff: None,
         release_id: None,
         retry_of: None,
         recheck: None,
@@ -394,9 +395,7 @@ pub(crate) fn cancel(paths: &Paths, id: &str) -> Result<Value> {
                 for member in &batch.members {
                     let member = store.job(&member.0)?;
                     ensure!(
-                        member.phase != Phase::AwaitingRepair
-                            || member.repaired_commit.is_none()
-                            || member.resulting_commit == member.repaired_commit,
+                        member.phase != Phase::AwaitingRepair || member.pending_repair().is_none(),
                         "complete the interrupted repair before cancelling this release"
                     );
                 }
@@ -406,9 +405,7 @@ pub(crate) fn cancel(paths: &Paths, id: &str) -> Result<Value> {
             }
         }
         ensure!(
-            job.phase != Phase::AwaitingRepair
-                || job.repaired_commit.is_none()
-                || job.resulting_commit == job.repaired_commit,
+            job.phase != Phase::AwaitingRepair || job.pending_repair().is_none(),
             "complete the interrupted repair before cancelling this job"
         );
         store.cancel(id)?;
@@ -450,6 +447,13 @@ pub(crate) fn repair(paths: &Paths, repo: &Path, id: &str, revision: &str) -> Re
 fn validate_repair(paths: &Paths, config: &Config, job: &Job, commit: &CommitId) -> Result<()> {
     let id = &job.id.0;
     let previous = job.effective_commit();
+    let pending = job.pending_repair();
+    if let Some((selected, _)) = pending {
+        ensure!(
+            selected == commit,
+            "an interrupted repair already selected another commit"
+        );
+    }
     ensure!(
         git::is_ancestor(paths, &config.common_git_dir, previous, commit)?,
         "repair commit must descend from the current job source"
@@ -458,14 +462,6 @@ fn validate_repair(paths: &Paths, config: &Config, job: &Job, commit: &CommitId)
         commit != previous,
         "repair requires a new committed source revision"
     );
-    if let Some(selected) = &job.repaired_commit
-        && job.resulting_commit.as_ref() != Some(selected)
-    {
-        ensure!(
-            selected == commit,
-            "an interrupted repair already selected another commit"
-        );
-    }
     let checkout = paths.job(id).join("worktree");
     ensure!(
         git::common(paths, &checkout)? == config.common_git_dir,
@@ -473,14 +469,15 @@ fn validate_repair(paths: &Paths, config: &Config, job: &Job, commit: &CommitId)
     );
     git::ensure_detached(paths, &checkout)?;
     let head = git::commit(paths, &checkout, "HEAD")?;
+    let retained = git::ref_value(paths, &config.common_git_dir, &git::result_ref(id)?)?;
+    let promoted = pending
+        .map(|(_, result)| result)
+        .filter(|result| retained.as_ref() == Some(*result));
     ensure!(
-        &head == previous || &head == commit,
+        &head == previous || &head == commit || promoted == Some(&head),
         "repair checkout HEAD changed unexpectedly"
     );
-    let pending = job.repaired_commit.as_ref() == Some(commit)
-        && job.resulting_commit.as_ref() != Some(commit);
-    let retained = git::ref_value(paths, &config.common_git_dir, &git::result_ref(id)?)?;
-    if !pending || retained.as_ref() != Some(commit) {
+    if promoted.is_none() {
         git::unchanged(paths, &checkout, &head)?;
     }
     Ok(())
@@ -496,20 +493,44 @@ fn accept_repair(
 ) -> Result<()> {
     let previous = job.effective_commit().clone();
     let checkout = paths.job(&job.id.0).join("worktree");
+    let result = if job.workflow.amend_repair {
+        git::amend_repair(&config.common_git_dir, job, &commit)?
+    } else {
+        commit.clone()
+    };
     // Persist the accepted identity before changing its ref or checkout. A
     // repeated repair with the same revision completes an interrupted handoff.
-    job.repaired_commit = Some(commit.clone());
-    store.save(job)?;
+    if let Some((_, recorded)) = job.pending_repair() {
+        ensure!(
+            recorded == &result,
+            "recorded repair result does not match its input"
+        );
+    } else {
+        if job.workflow.amend_repair {
+            job.repair_handoff = Some(RepairHandoff {
+                input: commit.clone(),
+                result: result.clone(),
+            });
+        } else {
+            job.repaired_commit = Some(commit.clone());
+        }
+        store.save(job)?;
+    }
+    if job.workflow.amend_repair {
+        git::retain_repair_input(paths, &config.common_git_dir, job, &commit)?;
+    }
     git::advance(
         paths,
         &config.common_git_dir,
         &git::result_ref(&job.id.0)?,
         Some(&previous),
-        &commit,
+        &result,
     )?;
-    git::reset_private(paths, &checkout, &commit)?;
+    git::reset_private(paths, &checkout, &result)?;
     let mut queued = job.clone();
-    queued.resulting_commit = Some(commit);
+    queued.resulting_commit = Some(result);
+    queued.repaired_commit = Some(commit);
+    queued.repair_handoff = None;
     queued.runs.extend(run);
     queued.operation = None;
     queued.phase = Phase::Queued;

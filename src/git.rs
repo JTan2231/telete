@@ -552,8 +552,8 @@ pub(crate) fn cleanup_development_worktree(
     );
     ensure!(
         is_ancestor(paths, repo, checked, integrated)?
-            && is_ancestor(paths, repo, &observed, integrated)?,
-        "integrated candidate does not include development branch {reference}"
+            && is_ancestor(paths, repo, &worktree.submitted, integrated)?,
+        "integrated candidate does not include the submitted and checked source for {reference}"
     );
 
     let checkouts = branch_checkouts(&main, &reference)?;
@@ -638,6 +638,8 @@ pub(crate) fn release_target_ref(target: &str) -> Result<String> {
 fn managed_ref(reference: &str) -> bool {
     reference.starts_with("refs/telete/jobs/")
         || reference.starts_with("refs/telete/results/")
+        || reference.starts_with("refs/telete/submitted/")
+        || reference.starts_with("refs/telete/repairs/")
         || reference.starts_with("refs/telete/releases/")
 }
 
@@ -957,22 +959,31 @@ pub(crate) fn retain_fixes(
     );
     let reference = result_ref(&job.id.0)?;
     let head = commit_id(repository.head()?.peel_to_commit()?.id())?;
+    let submitted = repository.find_commit(oid(&job.commit)?)?;
     if let Some(retained) = ref_value(paths, repo, &reference)? {
         ensure!(
             head == job.commit || head == retained,
             "fix command changed its checkout HEAD"
         );
         if retained != job.commit {
-            ensure!(
-                parents(checkout, &retained)? == [job.commit.clone()],
-                "retained fix commit is not a child of submitted source"
-            );
+            if job.workflow.amend_fix {
+                let tree = repository.find_commit(oid(&retained)?)?.tree_id();
+                ensure!(
+                    amended_commit(&repository, &submitted, tree, job.created)? == retained,
+                    "retained fix commit does not match the submitted commit amendment"
+                );
+                retain_submitted(paths, repo, job)?;
+            } else {
+                ensure!(
+                    parents(checkout, &retained)? == [job.commit.clone()],
+                    "retained fix commit is not a child of submitted source"
+                );
+            }
         }
         reset_private(paths, checkout, &retained)?;
         return Ok(retained);
     }
     ensure!(head == job.commit, "fix command changed its checkout HEAD");
-    let submitted = repository.find_commit(oid(&job.commit)?)?;
     let original_tree = submitted.tree()?;
     let mut index = repository.index()?;
     // Work from a fresh snapshot of the submitted tree. This index is never
@@ -983,6 +994,10 @@ pub(crate) fn retain_fixes(
     let tree = index.write_tree()?;
     let result = if tree == original_tree.id() {
         job.commit.clone()
+    } else if job.workflow.amend_fix {
+        let result = amended_commit(&repository, &submitted, tree, job.created)?;
+        retain_submitted(paths, repo, job)?;
+        result
     } else {
         let time = git2::Time::new(job.created.try_into()?, 0);
         let identity = git2::Signature::new("Telete", "telete@localhost", &time)?;
@@ -999,6 +1014,67 @@ pub(crate) fn retain_fixes(
     advance(paths, repo, &reference, None, &result)?;
     reset_private(paths, checkout, &result)?;
     Ok(result)
+}
+
+fn retain_submitted(paths: &Paths, repo: &Path, job: &crate::store::Job) -> Result<()> {
+    let reference = format!("refs/telete/submitted/{}", job.id);
+    advance(paths, repo, &reference, None, &job.commit)
+}
+
+/// Fold a validated repair's tree into the pre-repair source. The timestamp and
+/// inputs are fixed so an interrupted handoff can recover the same object ID.
+pub(crate) fn amend_repair(
+    repo: &Path,
+    job: &crate::store::Job,
+    candidate: &CommitId,
+) -> Result<CommitId> {
+    let repository = open(repo)?;
+    let source = repository.find_commit(oid(job.effective_commit())?)?;
+    let tree = repository.find_commit(oid(candidate)?)?.tree_id();
+    amended_commit(&repository, &source, tree, job.created)
+}
+
+pub(crate) fn retain_repair_input(
+    paths: &Paths,
+    repo: &Path,
+    job: &crate::store::Job,
+    candidate: &CommitId,
+) -> Result<()> {
+    let reference = format!("refs/telete/repairs/{}/{candidate}", job.id);
+    advance(paths, repo, &reference, None, candidate)
+}
+
+fn amended_commit(
+    repository: &git2::Repository,
+    original: &git2::Commit<'_>,
+    tree: git2::Oid,
+    created: u64,
+) -> Result<CommitId> {
+    if tree == original.tree_id() {
+        return commit_id(original.id());
+    }
+    let time: i64 = created.try_into()?;
+    // Use the original header bytes to preserve recorded parents even for
+    // shallow commits, and retain the original message verbatim.
+    let mut contents = format!("tree {tree}\n").into_bytes();
+    for header in original.raw_header_bytes().split(|&byte| byte == b'\n') {
+        if header.starts_with(b"committer ") {
+            writeln!(contents, "committer Telete <telete@localhost> {time} +0000")?;
+        } else if header.starts_with(b"parent ")
+            || header.starts_with(b"author ")
+            || header.starts_with(b"encoding ")
+        {
+            contents.extend_from_slice(header);
+            contents.push(b'\n');
+        }
+    }
+    contents.push(b'\n');
+    contents.extend_from_slice(original.message_raw_bytes());
+    commit_id(
+        repository
+            .odb()?
+            .write(git2::ObjectType::Commit, &contents)?,
+    )
 }
 
 fn open_private_worktree(paths: &Paths, checkout: &Path) -> Result<git2::Repository> {
@@ -1142,6 +1218,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn amendment_preserves_signed_merge_source_metadata_and_raw_message() -> Result<()> {
+        for format in [git2::ObjectFormat::Sha1, git2::ObjectFormat::Sha256] {
+            check_amendment_metadata(format)?;
+        }
+        Ok(())
+    }
+
+    fn check_amendment_metadata(format: git2::ObjectFormat) -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("repo");
+        let repo = git2::Repository::init_opts(
+            &path,
+            git2::RepositoryInitOptions::new()
+                .initial_head("main")
+                .object_format(format),
+        )?;
+        fs::write(path.join("source"), "before")?;
+        let first = crate::test_support::record(&repo, &["source"], "first")?;
+        fs::write(path.join("source"), "after")?;
+        let second = crate::test_support::record(&repo, &["source"], "second")?;
+        let original_tree = repo.find_commit(first)?.tree_id();
+        let amended_tree = repo.find_commit(second)?.tree_id();
+        let author = "author Original Author <author@example.com> 345678 -0330";
+        let message = b"\nR\xe9sum\xe9\n\nOriginal body\n";
+        let mut original = format!(
+            "tree {original_tree}\nparent {second}\nparent {first}\n{author}\n\
+             committer Original Committer <committer@example.com> 456789 +0100\n\
+             encoding ISO-8859-1\ngpgsig test-signature\n continuation\n\n"
+        )
+        .into_bytes();
+        original.extend_from_slice(message);
+        let original = repo.find_commit(repo.odb()?.write(git2::ObjectType::Commit, &original)?)?;
+
+        let same = amended_commit(&repo, &original, original_tree, 567_890)?;
+        assert_eq!(oid(&same)?, original.id());
+        let amended = amended_commit(&repo, &original, amended_tree, 567_890)?;
+        let amended = repo.find_commit(oid(&amended)?)?;
+        assert_eq!(
+            amended.raw_header()?,
+            format!(
+                "tree {amended_tree}\nparent {second}\nparent {first}\n{author}\n\
+                 committer Telete <telete@localhost> 567890 +0000\nencoding ISO-8859-1\n"
+            )
+        );
+        assert_eq!(amended.message_raw_bytes(), message);
+        Ok(())
+    }
+
+    #[test]
     fn sha256_source_survives_in_a_detached_job_worktree() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path().canonicalize()?;
@@ -1226,6 +1351,45 @@ mod tests {
         cleanup_development_worktree(&paths, &repo, &worktree, &head, &head)?;
         assert!(!checkout.exists());
         assert!(branch_tip(&paths, &repo, "topic").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_keeps_worktree_when_only_the_replacement_landed() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let paths = Paths::discovery(root.join("queue"));
+        let path = root.join("repo");
+        let repo = crate::test_support::init(&path)?;
+        fs::write(path.join("source"), "base")?;
+        let base = crate::test_support::record(&repo, &["source"], "base")?;
+        fs::write(path.join("source"), "submitted")?;
+        let original = crate::test_support::record(&repo, &["source"], "submitted")?;
+        let submitted = commit_id(original)?;
+        let checkout = root.join("topic");
+        crate::test_support::worktree(&path, "topic", &checkout, &submitted.0)?;
+        record_development_worktree(&paths, &checkout, "topic")?;
+        let worktree =
+            development_worktree(&paths, &checkout, &submitted)?.context("owned checkout")?;
+        let replacement = amended_commit(
+            &repo,
+            &repo.find_commit(original)?,
+            repo.find_commit(base)?.tree_id(),
+            crate::store::now(),
+        )?;
+        let topic_repo = open(&checkout)?;
+        topic_repo.reset(
+            &topic_repo.revparse_single(&replacement.0)?,
+            git2::ResetType::Hard,
+            None,
+        )?;
+
+        assert!(
+            cleanup_development_worktree(&paths, &path, &worktree, &replacement, &replacement)
+                .is_err()
+        );
+        assert!(checkout.exists());
+        assert_eq!(branch_tip(&paths, &path, "topic")?, replacement);
         Ok(())
     }
 }

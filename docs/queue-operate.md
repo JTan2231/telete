@@ -157,17 +157,22 @@ Inspect the admitted job rather than submitting it again. With `--follow`, a
 second JSON result reports the final observation.
 
 Each job starts from that exact commit in a clean private checkout. An optional
-`fix` command edits tracked source before checks. Telete records those edits in
-one direct child commit with `Telete <telete@localhost>` as both author and
-committer. No changes produce no new commit. The command keeps a detached HEAD;
-Telete stages existing tracked paths with its own index. New untracked files,
-build outputs, and command staging are excluded.
+`fix` command edits tracked source before checks. By default, Telete records
+those edits in one direct child commit with `Telete <telete@localhost>` as both
+author and committer. The command keeps a detached HEAD. Telete stages existing
+tracked paths with its own index, excluding untracked files and command staging.
+
+Set `"amend_fix": true` to fold the edits into a replacement for the submitted
+commit. The replacement keeps the original's ordered parents, author identity
+and date, and message. Telete is the committer and the replacement is unsigned.
+An identical tracked tree keeps the same SHA in either mode. The fix writes to
+the private checkout and Telete refs.
 
 Telete retains the resulting commit at `refs/telete/results/JOB`. It creates this
 ref even when corrections produce no changes or the fix command fails. A failed
-fix command stops the workflow after retaining its edits. Cancellation and
-scratch cleanup preserve the ref. The ref belongs to source history and remains
-until the project explicitly removes it.
+fix command stops the workflow after retaining its edits. If the fix amends the
+submitted commit, `refs/telete/submitted/JOB` retains the original. Cancellation
+and scratch cleanup preserve both refs until the project explicitly removes them.
 
 `commit` in job status remains the submitted SHA. When a workflow retains
 source for fixes, analysis, repair, or a batch, `resulting_commit` and
@@ -184,9 +189,12 @@ The supported workflow fields are:
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `fix` | absent | Apply tracked source corrections before checks. |
+| `amend_fix` | `false` | Fold tracked fixes into a replacement for the submitted commit. |
 | `analyze` | absent | Analyze source once and trigger repair on ordinary findings. |
 | `check` | required | Build or check the resulting source, including accepted repairs. |
 | `repair` | absent | Run a script to create a committed repair from a failed command's output. |
+| `max_auto_repairs` | `1` | Limit automatic repair attempts for each job. Set `0` for manual repair on eligible failures. |
+| `amend_repair` | `false` | Fold an accepted job repair into a replacement for the source that triggered repair. |
 | `prepare` | absent | Prepare the selected release source after checks and any composition. |
 | `deploy` | absent | Run after successful preceding stages. |
 | `batch` | absent | Combine compatible deployment requests before preparation and deployment. |
@@ -198,6 +206,10 @@ composition and preparation, integration when enabled, and deployment when
 selected. The repair command runs when eligible work needs repair. Deployment
 can be selected without preparation. Unknown config and command fields are
 rejected.
+
+The two amend flags are independent and frozen at submission. Both govern
+individual job stages. Combined release and merge repairs use their own
+contracts.
 
 Every command accepts `program`, optional literal `args`, optional `env`
 overrides, and optional `timeout_seconds`. Arguments default to an empty array
@@ -260,9 +272,11 @@ fast-forwards.
 
 After updating the branch, Telete can remove the original development worktree
 and branch when it created them, their source has been integrated, and they are
-still safe to remove. Previously created worktrees without Telete ownership
-metadata remain available for manual cleanup. `status` lists releases that
-need action under `waiting_merge`. The release enters `merging` while Telete
+still safe to remove. When the destination contains the replacement and the
+submitted SHA is absent from its history, the submitting worktree remains in
+place. Previously created worktrees without Telete ownership metadata remain
+available for manual cleanup. `status` lists releases that need action under
+`waiting_merge`. The release enters `merging` while Telete
 applies the change.
 `merged_commit` identifies the commit published to the destination and
 `merge_cleanup` reports any cleanup that needs attention. Deployment uses the
@@ -273,8 +287,9 @@ batch, the target's release ref still names its last successful deployment.
 
 Select `batch` to combine compatible deployment requests into one release.
 A batch requires `deploy`. Set `batch.check` to validate the combined source
-before preparation and deployment. Set `batch.repair` to let one command
-repair the combined source if that check reports an ordinary failure.
+before preparation and deployment. Set `batch.repair` to repair the combined
+source when that check reports an ordinary failure. Set `batch.max_auto_repairs`
+to limit those attempts.
 
 ```json
 {
@@ -289,7 +304,8 @@ repair the combined source if that check reports an ordinary failure.
     "compose": {"program": "ci/compose.sh"},
     "merge_repair": {"program": "ci/merge-repair.sh"},
     "check": {"program": "ci/release-check.sh"},
-    "repair": {"program": "ci/release-repair.sh"}
+    "repair": {"program": "ci/release-repair.sh"},
+    "max_auto_repairs": 2
   }
 }
 ```
@@ -301,9 +317,9 @@ deployment, the next group uses that target's last successful release instead.
 Telete pins the submitted bootstrap base at `refs/telete/jobs/base-JOB` until
 request cleanup.
 Use the same target for commands that deploy to the same destination. Compatible
-requests have the same target, composition, merge repair, batch check and
-repair, preparation, integration, deployment, and parameters. Individual fixes,
-analysis, and checks may differ.
+requests have the same target, composition, merge repair, batch check, batch
+repair and its limit, preparation, integration, deployment, and parameters.
+Individual fixes, analysis, checks, and repair limits may differ.
 
 With `batch.check`, the first member runs preliminary CI using its individual
 analysis and check commands. These commands are read-only for tracked source.
@@ -384,14 +400,23 @@ candidate. It receives that commit as `source.commit` and the frozen
 validate that candidate. The command must preserve the selected commit and
 tracked source.
 
-When the check exits with an ordinary failure and `batch.repair` is configured,
-Telete runs that command at stage `release_repair` in the same checkout. The
-failed check's captured stdout followed by stderr arrives on standard input.
-The repair must leave a clean tracked tree at detached HEAD with a new commit
-descended from the failed candidate. Telete retains that commit as the candidate
-and runs the batch check again. Each composition permits one repair. A passing
-check is required before preparing the selected commit. Any project manifest
-that records the candidate SHA must account for source changes made by repair.
+When the check exits with an ordinary failure, Telete may run the configured
+`batch.repair` command at stage `release_repair` in the same checkout. Standard
+input contains that check's captured stdout followed by stderr. The repair
+must leave a clean tracked tree at detached HEAD with a new commit descended
+from the failed candidate. Telete retains that commit as the candidate and
+runs the batch check again.
+
+`batch.max_auto_repairs` is a nonnegative integer that defaults to `1` and is
+frozen at submission. Set it to `0` to disable the combined repair command.
+Each recorded repair execution uses one attempt for that composition. When
+the destination branch moves and Telete recomposes, the new composition gets
+the full limit. Known repair command failures and invalid repair commits fail
+the release. An ordinary combined check failure also fails the release if the
+hook is absent or its limit is exhausted. Merge conflict repairs follow the
+`batch.merge_repair` contract. A passing combined check is required before
+preparation. Any project manifest that records the candidate SHA must account
+for source changes made by repair.
 
 ### Observe the release
 
@@ -408,13 +433,16 @@ action such as `merge`, `repair`, or `recover`, `release.blocker.job`
 identifies the job to act on. Queue-wide status lists live shared releases
 under `releases`. A failure summary records the failing job, stage, and reason.
 Its diagnostic path is available while the log is retained.
+Detailed job status reports the combined repair count and limit in
+`release.automatic_repair`. The failure reason identifies an exhausted limit.
 
 Run `telete --config telete.json retry JOB` with any member ID to queue a new
 attempt of a known failed release. The receipt links each new job to its original
 member. Repeating the request from any original member returns the same
 attempt. If that attempt fails, use one of its member IDs to retry it.
-The retry includes the frozen membership and composes against the
-release base and integration branch selected when it runs. With combined CI it
+The retry includes the frozen membership and repair limits, starts with fresh
+repair counts, and composes against the release base and integration branch
+selected when it runs. With combined CI it
 uses the original submitted commits. A retry of individual CI regenerates
 check outputs for previously checked members from their checked commits, and
 runs CI for any member without a passing check. Private analysis and fix outputs
@@ -475,9 +503,11 @@ defines no package or installation format.
 
 With analysis selected, `source.analyzed_commit` identifies the analyzed source
 from the analysis stage onward. After accepted repairs, `source.repaired_commit`
-identifies the accepted repair and `source.commit` selects that source for every
-later command. `inputs.analysis` is null during analysis and names its output
-directory in later stages. Analysis outputs remain available after agent repair.
+identifies the accepted revision. `source.commit` selects the effective source
+for individual commands, including the replacement when `amend_repair` folds
+the repair into its base. `inputs.analysis` is null during analysis and names its
+output directory in later stages. Analysis outputs remain available after agent
+repair.
 
 Standard input is closed except during automatic, batch, and merge repair.
 A known terminal exit remains known if output collection fails. Collection
@@ -498,42 +528,59 @@ behavior.
 ### Automatic repair
 
 Set the optional `repair` command in the workflow, for example
-`"repair": {"program": "ci/repair.sh"}`. Telete runs it once per job when
-analysis or check first triggers repair. The job shows `repairing` while
-the command uses the execution slot. Standard input contains the failed
-command's captured stdout followed immediately by its captured stderr,
-with no added separator.
+`"repair": {"program": "ci/repair.sh"}`. `max_auto_repairs` sets a nonnegative
+integer limit, defaults to `1`, and is frozen at submission. Analysis and all
+checks share the same limit for that job. Set `0` to send eligible failures
+directly to manual repair. The job shows `repairing` while the command uses the
+execution slot. Standard input contains the triggering execution's captured
+stdout followed immediately by its captured stderr, with no added separator.
 
 The script runs in the job's private checkout. It must exit successfully
 with a clean tracked tree and a new descendant commit at detached HEAD.
 Telete accepts that commit through the same handoff as `repair JOB REVISION`
-and requeues the job at `check`. A known script failure or invalid repair
-commit fails the job and retains diagnostics. An interruption without
-terminal evidence blocks the job until the command can be reconciled.
-If the next check triggers repair, the job waits for manual repair.
+and requeues the job for a fresh check. Analysis runs once. A known script
+failure or invalid repair commit fails the job and retains diagnostics. Each
+recorded automatic repair execution uses one attempt. Recovery reconciles the
+same execution and counts it once. Missing terminal evidence leaves it blocked.
+An eligible failure enters `awaiting_repair` when the hook is absent or the
+job has used all its attempts.
 
 ### Manual repair
 
 An `awaiting_repair` job releases the execution slot so other queued jobs can run.
-The waiting job retains its checkout, source ref, findings, and command outputs
-until explicit repair or cancellation. Waiting alone does not keep a worker
-running. `status` lists these jobs under `awaiting_repair`; `wait` returns a
-terminal observation with exit 1 while the job remains pending.
+The waiting job retains its checkout, source ref, findings, and latest failure
+outputs until explicit repair or cancellation. Waiting alone does not keep a
+worker running. `status` lists these jobs under `awaiting_repair`. Detailed job
+status reports the count and limit in `automatic_repair` and gives `repair`
+as the next action. The repair status explains whether the hook is absent or
+the limit is exhausted. `wait` returns a terminal observation with exit 1 while
+the job remains pending.
 
-Commit repairs in a development checkout, then accept that exact revision:
+Base repairs on the current job source named by `result_ref`, commit them in a
+development checkout, then hand off the exact revision:
 
 ```sh
 telete --config telete.json repair JOB REVISION
 ```
 
 The revision defaults to `HEAD` in the configured repository. It must be a new
-commit descended from the current job source. The command explicitly accepts those
-repairs, retains them at the job's result ref, and queues the same job after
-analysis. It preserves the submitted and analyzed identities. It does not run
-analysis or automatic fixes again. An interrupted repair can be completed by
+commit descended from the current job source. Telete accepts the repair, updates
+the job's result ref, and queues the same job at `check`. It preserves the
+submitted and analyzed identities and the automatic repair count and limit.
+An interrupted repair can be completed by
 repeating `repair` with the same revision. Complete an interrupted repair before
-cancelling its job. A different revision is rejected once
-an interrupted repair identity has been recorded.
+cancelling its job. A different revision is rejected once an interrupted repair
+identity has been recorded.
+
+Set `"amend_repair": true` to use the accepted tip's final tree in a replacement
+for the job source that triggered repair. This applies to automatic and manual
+repairs, with the same commit metadata rules as `amend_fix`. An identical tree
+keeps the source SHA and still gets a fresh check. `repaired_commit` identifies
+the accepted input, retained at `refs/telete/repairs/JOB/REPAIR_SHA`. `resulting_commit`
+identifies the source selected for the next check. With both flags enabled,
+fixes and repairs fold into one replacement for the submitted commit. With
+only `amend_repair`, repairs fold into the separate fix commit if one exists,
+or into the submitted commit otherwise.
 
 If analysis failed, its status becomes `accepted_after_repair` and the original
 result remains recorded. Later commands receive the repaired source and any

@@ -19,13 +19,20 @@ A private supervisor restarts its worker; losing that supervisor or restarting
 the machine requires a later queue mutation to arrange execution again.
 
 Resolve the submitted revision once, defaulting to HEAD. An optional fix command
-runs first and may edit tracked source. Telete commits those edits as a direct
-child with Telete as author and committer. Preserve the submitted identity and
-the resulting checked identity separately. Retain generated commits under normal
+runs first and may edit tracked source. By default Telete commits those edits as
+a direct child with Telete as author and committer. `amend_fix` folds them into a
+replacement for the submitted commit. Preserve the submitted identity and the
+resulting checked identity separately. Retain generated commits under normal
 Git refs after scratch cleanup. Use the resulting commit for checks and release
 composition. A completed analysis can wait for explicit committed agent
 repairs. Waiting releases the queue slot and retains its source and diagnostics.
-Continue accepted repairs after analysis and preserve analyzed and repaired identities.
+Continue accepted repairs after analysis. `amend_repair` folds the accepted tree
+into a replacement for the source that triggered repair. Preserve analyzed and
+accepted repair identities separately from the effective source.
+Freeze automatic repair limits at submission. Count each recorded attempt once
+per job, or per composition for combined batch repair. An eligible individual
+failure at the limit waits for manual repair. An eligible combined check failure
+at the limit fails the release.
 By default, integrate the prepared release source into the configured local
 branch before deployment. Support manual integration and disabled integration.
 Clean up only Telete-created development worktrees that still safely match

@@ -245,6 +245,28 @@ pub(crate) struct ReleaseReport {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct RepairHandoff {
+    pub input: CommitId,
+    pub result: CommitId,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RepairUnavailable {
+    NotConfigured,
+    LimitExhausted,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RepairBudget {
+    pub used: usize,
+    pub limit: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<RepairUnavailable>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 // Persist orthogonal facts independently of the phase: cancellation
 // and uncertain operations can coexist and must survive recovery.
 pub(crate) struct Job {
@@ -264,6 +286,8 @@ pub(crate) struct Job {
     pub analyzed_commit: Option<CommitId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repaired_commit: Option<CommitId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_handoff: Option<RepairHandoff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_id: Option<JobId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +326,25 @@ impl Job {
 
     pub(crate) fn effective_commit(&self) -> &CommitId {
         self.resulting_commit.as_ref().unwrap_or(&self.commit)
+    }
+
+    pub(crate) fn pending_repair(&self) -> Option<(&CommitId, &CommitId)> {
+        if let Some(handoff) = &self.repair_handoff {
+            return Some((&handoff.input, &handoff.result));
+        }
+        // A direct repair records its input in repaired_commit before applying it.
+        self.repaired_commit
+            .as_ref()
+            .filter(|commit| {
+                !self.workflow.amend_repair && self.resulting_commit.as_ref() != Some(*commit)
+            })
+            .map(|commit| (commit, commit))
+    }
+
+    pub(crate) fn accepted_repair(&self) -> Option<&CommitId> {
+        self.repaired_commit.as_ref().filter(|commit| {
+            self.workflow.amend_repair || self.resulting_commit.as_ref() == Some(*commit)
+        })
     }
 
     pub(crate) fn execution_commit(&self) -> &CommitId {
@@ -356,8 +399,77 @@ impl Job {
             .map_or(&[], |index| &self.runs[index + 1..])
     }
 
-    fn stage_run(&self, stage: &str, active_composition: bool) -> Option<&StageRun> {
-        if active_composition {
+    pub(crate) fn repair_budget(&self) -> RepairBudget {
+        self.automatic_repair_budget(
+            &self.runs,
+            "repair",
+            Phase::Repairing,
+            self.workflow.repair.is_some(),
+            self.workflow.max_auto_repairs,
+        )
+    }
+
+    pub(crate) fn release_repair_budget(&self) -> Option<RepairBudget> {
+        let batch = self
+            .workflow
+            .batch
+            .as_ref()
+            .filter(|batch| batch.check.is_some())?;
+        let runs = if self.release_commit.is_some() {
+            self.release_runs()
+        } else {
+            &[]
+        };
+        Some(self.automatic_repair_budget(
+            runs,
+            "release_repair",
+            Phase::RepairingRelease,
+            batch.repair.is_some(),
+            batch.max_auto_repairs,
+        ))
+    }
+
+    fn automatic_repair_budget(
+        &self,
+        runs: &[StageRun],
+        stage: &str,
+        phase: Phase,
+        configured: bool,
+        limit: u32,
+    ) -> RepairBudget {
+        // An admitted attempt starts as an operation and settles as one run.
+        // Both are durable and recovery uses the same operation identity.
+        let admitted = self
+            .operation
+            .as_ref()
+            .is_some_and(|operation| operation.phase == phase);
+        let used = runs.iter().filter(|run| run.stage == stage).count() + usize::from(admitted);
+        let unavailable = if !configured {
+            Some(RepairUnavailable::NotConfigured)
+        } else if used >= limit as usize {
+            Some(RepairUnavailable::LimitExhausted)
+        } else {
+            None
+        };
+        RepairBudget {
+            used,
+            limit,
+            unavailable,
+        }
+    }
+
+    fn stage_run(&self, stage: &str, active: bool) -> Option<&StageRun> {
+        if (active
+            && matches!(
+                stage,
+                "compose" | "merge_repair" | "repair" | "release_check" | "release_repair"
+            ))
+            || (stage == "check"
+                && matches!(
+                    self.phase,
+                    Phase::Queued | Phase::Starting | Phase::Checking
+                ))
+        {
             return None;
         }
         let runs = if matches!(stage, "release_check" | "release_repair") {
@@ -421,6 +533,15 @@ impl Job {
         if self.resulting_commit.is_some() {
             value["result_ref"] = serde_json::json!(crate::git::result_ref(&self.id.0)?);
         }
+        if !self.workflow.combined_release()
+            && self.recheck.is_none()
+            && (self.workflow.analyze.is_some() || self.workflow.repair.is_some())
+        {
+            value["automatic_repair"] = serde_json::to_value(self.repair_budget())?;
+        }
+        if self.phase == Phase::AwaitingRepair {
+            value["next_action"] = serde_json::json!("repair");
+        }
         value["stages"] = serde_json::Value::Array(
             self.stages()
                 .into_iter()
@@ -444,7 +565,7 @@ impl Job {
                         || self.phase == phase;
                     let stopped = self.stopped_phase == Some(phase);
                     let composing = matches!(stage, "compose" | "merge_repair");
-                    let run = self.stage_run(stage, composing && active);
+                    let run = self.stage_run(stage, active);
                     let status = if !requested {
                         "not_requested"
                     } else if (active || stopped) && self.unresolved {
@@ -463,10 +584,7 @@ impl Job {
                     } else if let Some(run) = run {
                         if run.result.success() {
                             "succeeded"
-                        } else if stage == "analyze"
-                            && self.repaired_commit.is_some()
-                            && self.resulting_commit.as_ref() == self.repaired_commit.as_ref()
-                        {
+                        } else if stage == "analyze" && self.accepted_repair().is_some() {
                             "accepted_after_repair"
                         } else {
                             "failed"
@@ -1078,6 +1196,7 @@ mod tests {
             resulting_commit: None,
             analyzed_commit: None,
             repaired_commit: None,
+            repair_handoff: None,
             release_id: None,
             retry_of: None,
             recheck: None,

@@ -84,6 +84,15 @@ fn empty_parameters() -> serde_json::Value {
     serde_json::json!({})
 }
 
+fn default_max_auto_repairs() -> u32 {
+    1
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
+fn is_default_max_auto_repairs(limit: &u32) -> bool {
+    *limit == default_max_auto_repairs()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchConfig {
@@ -96,6 +105,11 @@ pub(crate) struct BatchConfig {
     pub check: Option<WorkflowCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair: Option<WorkflowCommand>,
+    #[serde(
+        default = "default_max_auto_repairs",
+        skip_serializing_if = "is_default_max_auto_repairs"
+    )]
+    pub max_auto_repairs: u32,
 }
 
 impl BatchConfig {
@@ -165,11 +179,20 @@ impl Default for IntegrationConfig {
 pub(crate) struct Workflow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fix: Option<WorkflowCommand>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub amend_fix: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyze: Option<WorkflowCommand>,
     pub check: WorkflowCommand,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair: Option<WorkflowCommand>,
+    #[serde(
+        default = "default_max_auto_repairs",
+        skip_serializing_if = "is_default_max_auto_repairs"
+    )]
+    pub max_auto_repairs: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub amend_repair: bool,
     #[serde(default)]
     pub prepare: Option<WorkflowCommand>,
     #[serde(default)]
@@ -292,10 +315,16 @@ struct ProjectFile {
     #[serde(default)]
     fix: Option<WorkflowCommand>,
     #[serde(default)]
+    amend_fix: bool,
+    #[serde(default)]
     analyze: Option<WorkflowCommand>,
     check: WorkflowCommand,
     #[serde(default)]
     repair: Option<WorkflowCommand>,
+    #[serde(default = "default_max_auto_repairs")]
+    max_auto_repairs: u32,
+    #[serde(default)]
+    amend_repair: bool,
     #[serde(default)]
     prepare: Option<WorkflowCommand>,
     #[serde(default)]
@@ -350,9 +379,12 @@ pub(crate) fn read(path: &Path) -> Result<ProjectConfig> {
         .filter(|config| config.mode != IntegrationMode::Off);
     let workflow = Workflow {
         fix: file.fix,
+        amend_fix: file.amend_fix,
         analyze: file.analyze,
         check: file.check,
         repair: file.repair,
+        max_auto_repairs: file.max_auto_repairs,
+        amend_repair: file.amend_repair,
         prepare: file.prepare,
         deploy: file.deploy,
         batch: file.batch,
@@ -474,6 +506,12 @@ mod tests {
         });
         let selected = workflow(value.clone());
         selected.validate()?;
+        assert_eq!(selected.batch.as_ref().unwrap().max_auto_repairs, 1);
+        assert!(
+            serde_json::to_value(&selected)?["batch"]
+                .get("max_auto_repairs")
+                .is_none()
+        );
         assert_eq!(
             selected.command("compose")?.program,
             Path::new("ci/compose")
@@ -510,23 +548,36 @@ mod tests {
     }
 
     #[test]
-    fn project_config_reads_repair_and_batch_selection() -> Result<()> {
+    fn project_config_reads_repair_amend_and_batch_selection() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("telete.json");
         std::fs::write(
             &path,
             serde_json::to_vec(&json!({
                 "repo": ".", "state": ".telete",
+                "amend_fix": true,
                 "check": {"program": "check"},
                 "repair": {"program": "repair"},
+                "max_auto_repairs": 0,
+                "amend_repair": true,
                 "deploy": {"program": "deploy"},
                 "batch": {
                     "target": "production", "base": "main",
                     "compose": {"program": "compose"},
+                    "check": {"program": "release-check"},
+                    "repair": {"program": "release-repair"},
+                    "max_auto_repairs": 3,
                 },
             }))?,
         )?;
         let project = read(&path)?;
+        assert!(project.workflow.amend_fix);
+        assert!(project.workflow.amend_repair);
+        assert_eq!(project.workflow.max_auto_repairs, 0);
+        assert_eq!(
+            serde_json::from_value::<Workflow>(serde_json::to_value(&project.workflow)?)?,
+            project.workflow
+        );
         assert_eq!(
             project.workflow.command("repair")?.program,
             Path::new("repair")
@@ -535,7 +586,37 @@ mod tests {
         assert_eq!(batch.target, "production");
         assert_eq!(batch.base, "main");
         assert_eq!(batch.compose.program, Path::new("compose"));
+        assert_eq!(batch.max_auto_repairs, 3);
         Ok(())
+    }
+
+    #[test]
+    fn repair_limits_reject_invalid_values() {
+        for limit in [
+            json!(-1),
+            json!(1.5),
+            json!("2"),
+            json!(null),
+            json!(4_294_967_296_u64),
+        ] {
+            let check = json!({"program": "check"});
+            assert!(
+                serde_json::from_value::<Workflow>(json!({
+                    "check": check,
+                    "max_auto_repairs": limit,
+                }))
+                .is_err()
+            );
+            assert!(
+                serde_json::from_value::<BatchConfig>(json!({
+                    "target": "production",
+                    "base": "main",
+                    "compose": {"program": "compose"},
+                    "max_auto_repairs": limit,
+                }))
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -582,10 +663,23 @@ mod tests {
         let project = read(&path)?;
         assert_eq!(project.repo, directory.path());
         assert_eq!(project.state, directory.path().join(".telete"));
+        assert!(!project.workflow.amend_fix);
+        assert!(!project.workflow.amend_repair);
+        assert_eq!(project.workflow.max_auto_repairs, 1);
+        let retained = serde_json::to_value(&project.workflow)?;
+        assert!(retained.get("amend_fix").is_none());
+        assert!(retained.get("amend_repair").is_none());
+        assert!(retained.get("max_auto_repairs").is_none());
+        assert_eq!(
+            serde_json::from_value::<Workflow>(retained)?,
+            project.workflow
+        );
         for value in [
             json!({"check":{"program":"check"}}),
             json!({"repo":"..","state":"../.telete","check":{"program":"check"},"integrate":true}),
             json!({"repo":"..","state":"../.telete","check":{"program":"check"},"accept":true}),
+            json!({"repo":"..","state":"../.telete","check":{"program":"check"},"amend_fix":"true"}),
+            json!({"repo":"..","state":"../.telete","check":{"program":"check"},"amend_repair":null}),
             json!({"repo":"..","state":"../.telete","check":{"program":"check"},"unknown":true}),
         ] {
             std::fs::write(&path, serde_json::to_vec(&value)?)?;

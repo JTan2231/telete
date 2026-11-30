@@ -216,6 +216,9 @@ pub(super) fn output(
     };
     let mut value = serde_json::to_value(&report)?;
     value["next_action"] = json!(action);
+    if let Some(budget) = leader.and_then(Job::release_repair_budget) {
+        value["automatic_repair"] = serde_json::to_value(budget)?;
+    }
     if !blocked_by.is_null() {
         value["blocker"] = blocked_by;
     }

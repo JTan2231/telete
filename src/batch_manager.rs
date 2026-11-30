@@ -11,6 +11,7 @@ fn compatible(left: &Job, right: &Job) -> bool {
                 && left_batch.merge_repair == right_batch.merge_repair
                 && left_batch.check == right_batch.check
                 && left_batch.repair == right_batch.repair
+                && left_batch.max_auto_repairs == right_batch.max_auto_repairs
                 && left.workflow.prepare == right.workflow.prepare
                 && left.workflow.deploy == right.workflow.deploy
                 && left.workflow.integration() == right.workflow.integration()

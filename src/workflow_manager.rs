@@ -2,6 +2,7 @@
 
 use super::{Context, Job, Phase, Result, StageRun, Worker, bail, ensure, fs, json, store};
 use crate::{broker, invocation, process::CommandSpec};
+use store::RepairUnavailable;
 
 impl Worker<'_> {
     fn workflow_command(&self, job: &Job, stage: &str, operation: &str) -> Result<CommandSpec> {
@@ -320,7 +321,7 @@ impl Worker<'_> {
             return self.save(job, Phase::RepairingMerge);
         }
         if !success && repairable && !job.cancel_requested {
-            if job.workflow.repair.is_some() && !job.runs.iter().any(|run| run.stage == "repair") {
+            if job.repair_budget().unavailable.is_none() {
                 return self.save(job, Phase::Repairing);
             }
             job.stopped_phase = Some(job.phase);
@@ -371,13 +372,17 @@ impl Worker<'_> {
             if stage != "release_check" {
                 return self.defer_release(job);
             }
-            if job.workflow.command("release_repair").is_ok()
-                && !job
-                    .release_runs()
-                    .iter()
-                    .any(|run| run.stage == "release_repair")
-            {
-                return self.save(job, Phase::RepairingRelease);
+            if let Some(budget) = job.release_repair_budget() {
+                match budget.unavailable {
+                    None => return self.save(job, Phase::RepairingRelease),
+                    Some(RepairUnavailable::LimitExhausted) => {
+                        job.last_error = Some(format!(
+                            "Automatic release repair limit exhausted ({}/{})",
+                            budget.used, budget.limit
+                        ));
+                    }
+                    Some(RepairUnavailable::NotConfigured) => {}
+                }
             }
         }
         self.fail_workflow_stage(job, stage)
@@ -473,9 +478,8 @@ impl Worker<'_> {
 
     fn complete_repair(&self, job: &mut Job, run: StageRun) -> Result<()> {
         let _admission = store::lock(&self.paths.root.join("admission.lock"), true)?;
-        let pending = job.repaired_commit.as_ref() != job.resulting_commit.as_ref()
-            && job.repaired_commit.is_some();
-        if !pending && self.store.job(&job.id.0)?.cancel_requested {
+        let pending = job.pending_repair();
+        if pending.is_none() && self.store.job(&job.id.0)?.cancel_requested {
             job.operation = None;
             job.runs.push(run);
             return self.finish(
@@ -491,7 +495,11 @@ impl Worker<'_> {
                 "Workflow repair failed for {}",
                 job.effective_commit()
             );
-            let commit = crate::git::commit(self.paths, &self.worktree(job), "HEAD")?;
+            let commit = if let Some((input, _)) = pending {
+                input.clone()
+            } else {
+                crate::git::commit(self.paths, &self.worktree(job), "HEAD")?
+            };
             super::validate_repair(self.paths, &self.config, job, &commit)?;
             Ok(commit)
         })();
@@ -505,7 +513,7 @@ impl Worker<'_> {
                 Some(run),
             ),
             Err(error) => {
-                if !pending {
+                if pending.is_none() {
                     job.operation = None;
                     job.runs.push(run);
                 }

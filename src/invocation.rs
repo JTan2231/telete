@@ -47,9 +47,7 @@ pub(crate) fn bind(
         source["analyzed_commit"] = json!(commit);
     }
     // Reconstruct a repair invocation with its original source during handoff recovery.
-    if let Some(commit) = &job.repaired_commit
-        && (stage != "repair" || job.resulting_commit.as_ref() == Some(commit))
-    {
+    if let Some(commit) = job.accepted_repair() {
         source["repaired_commit"] = json!(commit);
     }
     if let Some(release) = &job.release_id {
