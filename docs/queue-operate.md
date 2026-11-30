@@ -2,9 +2,10 @@
 
 Telete runs committed repository workflows on macOS. By default, projects
 under the same macOS account share one serial queue. The project config selects
-one required check command and optional fix, analysis, repair, preparation, and
-deployment commands. Telete owns scheduling and execution records. Configured
-commands own the meaning of their checks, outputs, and deployment effects.
+one required check command and optional fix, analysis, repair, preparation,
+deployment, and notification commands. Telete owns scheduling and execution
+records. Configured commands own the meaning of their checks, outputs, and
+deployment effects.
 
 ## Select a project
 
@@ -199,6 +200,7 @@ The supported workflow fields are:
 | `deploy` | absent | Run after successful preceding stages. |
 | `batch` | absent | Combine compatible deployment requests before preparation and deployment. |
 | `integration` | automatic into `main` for deployments | Publish the exact release source on a local branch before deploying. |
+| `notify` | absent | Run a project script when Telete records a new outcome requiring attention. |
 | `parameters` | `{}` | Pass the supplied object unchanged to commands. |
 
 The normal order is optional fixes, optional analysis, check, optional release
@@ -213,11 +215,12 @@ contracts.
 
 Every command accepts `program`, optional literal `args`, optional `env`
 overrides, and optional `timeout_seconds`. Arguments default to an empty array
-and overrides to an empty object. An omitted or null timeout is unbounded; a
-supplied timeout must be positive. Every command runs in the private checkout.
-Programs can be absolute executable paths or normalized paths relative to that
-checkout. These rules apply equally to all stages. The selected config
-authorizes the commands it names.
+and overrides to an empty object. A supplied timeout must be positive. Workflow
+stages run in the private checkout and use an unbounded timeout when it is
+omitted or null. Their programs can be absolute executable paths or normalized
+paths relative to that checkout. See [notifications](#notify-when-work-needs-attention)
+for the hook's working directory and timeout. The selected config authorizes
+the commands it names.
 
 Arguments and environment values are literal. Select a shell explicitly when
 shell interpretation is needed. Environment names must start with an ASCII
@@ -226,10 +229,10 @@ Programs, arguments, and environment values cannot contain NUL. `TELETE_` names
 are reserved for Telete; other environment variables belong to the project.
 
 Commands inherit the managed worker's environment at launch and use ordinary
-permissions, with their configured overrides and Telete context. The supervisor
-inherits the environment of the invocation that starts it, and its workers
-inherit that environment. Jobs joining an existing worker use that worker's
-environment. Telete does not select a toolchain,
+permissions with their configured overrides. Workflow stages also receive
+`TELETE_CONTEXT`. The supervisor inherits the environment of the invocation
+that starts it, and its workers inherit that environment. Jobs joining an
+existing worker use that worker's environment. Telete does not select a toolchain,
 rewrite home or cache locations, impose a filesystem sandbox, or promise
 reproducible execution. If the project needs a particular environment, cache,
 compiler target directory, or credential reference, select it in its commands
@@ -509,7 +512,8 @@ the repair into its base. `inputs.analysis` is null during analysis and names it
 output directory in later stages. Analysis outputs remain available after agent
 repair.
 
-Standard input is closed except during automatic, batch, and merge repair.
+Workflow stage standard input is closed except during automatic, batch, and
+merge repair.
 A known terminal exit remains known if output collection fails. Collection
 failure is a separate observation.
 A program that fails to start has a recorded start-error result. Neither failure
@@ -595,6 +599,55 @@ build that supports the selected hook.
 
 Use `cancel JOB` to discard a waiting job at its safe boundary. Use `recover JOB`
 to reconcile an uncertain command using matching terminal evidence.
+
+## Notify when work needs attention
+
+Set the optional `notify` command in the project config, for example
+`"notify": {"program": "/usr/local/bin/telete-notify"}`. Submission saves the
+command settings with the job. Use an absolute executable path that remains
+available after a development checkout is removed. The hook runs from a
+per-event directory in the job's private runtime, outside the workflow
+checkout, execution slot, and command gate. Its timeout defaults to 30 seconds.
+
+Telete creates an event for these newly recorded outcomes when a hook is
+configured.
+
+- An individual job enters `awaiting_repair` after an eligible failure with
+  automatic repair absent, disabled, or exhausted. A successful automatic
+  repair still gets a fresh check, even after the last permitted attempt.
+- An accepted individual job fails with a known terminal outcome, such as a
+  failed repair command, an invalid repair commit, or a deployment failure.
+- A shared release attempt fails, including when a combined check fails after
+  exhausting automatic repair. The release leader's saved hook handles shared
+  events, with the failing member identified when known. The release reuses
+  an existing member event if it reports that same failure.
+- An integration error requires operator action. For a dirty destination
+  checkout, correct it and run `merge JOB`. Configured manual approval
+  follows the ordinary `waiting_merge` path.
+- A workflow execution becomes `blocked` because its matching terminal
+  evidence is missing. The event identifies the operation to inspect.
+
+The hook reads a JSON event from standard input. The event includes a stable
+`id`, `kind`, `job`, `stage`, `reason`, and source `commit`. Event kinds are
+`awaiting_repair`, `job_failed`, `release_failed`, `integration_blocked`, and
+`execution_blocked`. When available, the event also includes a `release` ID,
+an `operation` ID, `automatic_repair` counts, a `next_action` verb such as
+`repair`, `merge`, `recover`, or `retry`, and an absolute `diagnostics` path
+to a retained stage log or command request. The project script chooses
+recipients, routing, and delivery.
+
+The worker persists the event with the workflow outcome and records launch
+intent before invoking the hook. After a restart it can dispatch pending
+events. A launch without terminal evidence remains uncertain and is never
+automatically replayed. A fresh failure after operator action can create
+another event. For the same source, repeated merge attempts create another
+event when the integration error changes.
+
+Telete retains the latest event and hook result with the job. In
+`telete --json status JOB`, `notification.event` contains the event and
+`notification.delivery.state` is `pending`, `running`, `succeeded`, `failed`,
+or `uncertain`. Delivery includes the exit code, timeout, signal, and error
+when available. Hook failure or timeout leaves the workflow outcome intact.
 
 ## Operate and recover work
 

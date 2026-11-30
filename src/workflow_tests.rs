@@ -40,7 +40,7 @@ fn fixture() -> Result<(tempfile::TempDir, ProjectConfig, CommitId)> {
         check:crate::workflow::WorkflowCommand { program:"check.sh".into(), args:Vec::new(),
             timeout_seconds:Some(10), env:BTreeMap::from([("MARKER".into(),
                 paths.root.join("observed").display().to_string())]) },
-        prepare:None, deploy:None, batch:None, integration:None, parameters:json!({"suite":"fixture"}),
+        prepare:None, deploy:None, notify:None, batch:None, integration:None, parameters:json!({"suite":"fixture"}),
     }};
     Ok((temporary, project, commit))
 }
@@ -286,6 +286,13 @@ fn recovery_consumes_delayed_terminal_evidence_without_repeating_effects() -> Re
     project.workflow.prepare = Some(crate::workflow::WorkflowCommand {
         program:"/usr/bin/true".into(), args:Vec::new(), env:BTreeMap::new(), timeout_seconds:Some(10),
     });
+    let notice = project.state.join("notice.json");
+    project.workflow.notify = Some(crate::workflow::WorkflowCommand {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), "cat >> \"$NOTIFY_TEST_NOTICE\"".into()],
+        env: BTreeMap::from([("NOTIFY_TEST_NOTICE".into(), notice.display().to_string())]),
+        timeout_seconds: Some(10),
+    });
     let (paths, id) = enqueue(&project, "HEAD")?;
     worker_once(&paths)?;
     assert_eq!(worker_once(&paths)?["phase"], "preparing");
@@ -302,17 +309,23 @@ fn recovery_consumes_delayed_terminal_evidence_without_repeating_effects() -> Re
     execution["state"] = json!("running");
     execution["result"] = Value::Null;
     store::atomic_json(&gate, &execution)?;
-    job.phase = Phase::Blocked;
-    job.stopped_phase = Some(Phase::Checking);
-    job.unresolved = true;
-    job.outcome = None;
+    job.phase = Phase::Checking;
     job.operation = Some(Operation { phase:Phase::Checking, name:run.operation,
         commit:source, result:receipt.clone(), started:run.stamp });
     job.runs.clear();
     store.save(&mut job)?;
+    let blocked = worker_once(&paths)?;
+    assert_eq!(blocked["phase"], "blocked");
+    let event: Value = serde_json::from_slice(&fs::read(&notice)?)?;
+    assert_eq!(blocked["notification"]["event"], event);
+    assert_eq!(blocked["notification"]["delivery"]["state"], "succeeded");
+    assert_eq!(event["kind"], "execution_blocked");
+    assert_eq!(event["stage"], "check");
+    assert_eq!(event["operation"], "workflow-check-0");
     assert!(recover(&paths, &id).is_err());
     assert!(resume(&paths).is_err());
     assert_eq!(worker_once(&paths)?["phase"], "blocked");
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(&notice)?)?, event);
     assert!(!receipt.exists());
     assert_eq!(fs::read_to_string(paths.root.join("observed"))?, "selected source\n");
     store::atomic_bytes(&completion_path, &completion)?;

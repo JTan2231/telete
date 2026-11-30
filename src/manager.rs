@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::git;
 use crate::model::{CommitId, JobId};
+use crate::notification;
 use crate::paths::Paths;
 use crate::shared_queue::{Candidate, Queue, Slot};
 use crate::store::{self, Cleanup, Config, Job, Operation, Phase, RepairHandoff, Store};
@@ -20,6 +21,8 @@ mod batch_manager;
 #[path = "integration_manager.rs"]
 mod integration_manager;
 pub(crate) use integration_manager::request_merge as merge;
+#[path = "notification_manager.rs"]
+mod notification_manager;
 #[path = "retry_manager.rs"]
 mod retry_manager;
 pub(crate) use retry_manager::request_retry as retry;
@@ -179,6 +182,7 @@ fn new_job(id: JobId, commit: CommitId, workflow: Workflow) -> Job {
         unresolved: false,
         last_error: None,
         cleanup: Cleanup::default(),
+        notification: None,
     }
 }
 
@@ -241,9 +245,15 @@ pub(crate) fn project_status(
 
 fn job_status(paths: &Paths, store: &Store, id: &str) -> Result<Value> {
     store.snapshot(|| {
-        let mut value = match store.completion(id)? {
-            Some(completion) => completion,
-            None => store.job(id)?.output()?,
+        let mut value = if let Some(completion) = store.completion(id)? {
+            completion
+        } else {
+            let job = store.job(id)?;
+            let mut value = job.output()?;
+            if let Some(notice) = notification::output(paths, &job)? {
+                value["notification"] = notice;
+            }
+            value
         };
         let Some(release) = value["release_id"].as_str() else {
             return Ok(value);
@@ -268,6 +278,29 @@ fn job_status(paths: &Paths, store: &Store, id: &str) -> Result<Value> {
             store.completion_list()?
         };
         value["release"] = release_report::output(paths, store, &jobs, &completions, &release)?;
+        let failed_member = value["release"]["failure"]["job"]
+            .as_str()
+            .filter(|failed| *failed != release.0)
+            .and_then(|failed| jobs.iter().find(|job| job.id.0 == failed));
+        if let Some(member) = failed_member
+            && let Some(event) = &member.notification
+            && event.kind == notification::Kind::JobFailed
+            && (value["notification"].is_null() || id == release.0)
+        {
+            if let Some(notice) = notification::output(paths, member)? {
+                value["notification"] = notice;
+            }
+        } else if value["notification"].is_null()
+            && let Some(leader) = jobs.iter().find(|job| job.id == release)
+            && leader
+                .notification
+                .as_ref()
+                .and_then(|event| event.release.as_ref())
+                == Some(&release)
+            && let Some(notice) = notification::output(paths, leader)?
+        {
+            value["notification"] = notice;
+        }
         Ok(value)
     })
 }
@@ -651,7 +684,7 @@ pub(crate) async fn worker(paths: &Paths) -> Result<()> {
             // command must settle before replacement or recovery takes over.
             let _execution = store::lock(&paths.root.join("worker.lock"), true)?;
             worker.tick()?;
-            if !needs_worker_in(&worker.store)? {
+            if !needs_worker_in(paths, &worker.store)? {
                 return Ok(());
             }
         }
@@ -663,10 +696,10 @@ pub(crate) async fn worker(paths: &Paths) -> Result<()> {
 /// records still need cleanup before the runtime may stop.
 pub(crate) fn needs_worker(paths: &Paths) -> Result<bool> {
     let (store, _) = configured(paths)?;
-    needs_worker_in(&store)
+    needs_worker_in(paths, &store)
 }
 
-fn needs_worker_in(store: &Store) -> Result<bool> {
+fn needs_worker_in(paths: &Paths, store: &Store) -> Result<bool> {
     let latest = store.get::<u64>("latest_finished_sequence")?;
     let jobs = store.jobs()?;
     if jobs.iter().any(|job| {
@@ -684,7 +717,9 @@ fn needs_worker_in(store: &Store) -> Result<bool> {
         return Ok(true);
     }
     for job in &jobs {
-        if retry_manager::awaiting_retry_recipe(store, &jobs, job)? {
+        if notification::pending(paths, job)
+            || retry_manager::awaiting_retry_recipe(store, &jobs, job)?
+        {
             return Ok(true);
         }
     }
@@ -845,6 +880,7 @@ impl Worker<'_> {
 
     fn tick(&mut self) -> Result<Value> {
         self.settle_releases()?;
+        self.dispatch_notifications();
         self.cleanup_settled()?;
         let Some(mut job) = self.claim()? else {
             self.forget_idle()?;
@@ -870,6 +906,7 @@ impl Worker<'_> {
             self.release_slot()?;
         }
         self.settle_releases()?;
+        self.dispatch_notifications();
         self.cleanup_settled()?;
         if job.phase.terminal() {
             self.forget_idle()?;
@@ -964,6 +1001,29 @@ impl Worker<'_> {
         message: String,
         unresolved: bool,
     ) -> Result<()> {
+        if unresolved {
+            self.note_attention(job, notification::Kind::ExecutionBlocked, &message);
+        } else if outcome == Phase::Failed {
+            self.note_attention(
+                job,
+                if job.batch.is_some() {
+                    notification::Kind::ReleaseFailed
+                } else {
+                    notification::Kind::JobFailed
+                },
+                &message,
+            );
+        }
+        self.settle(job, outcome, message, unresolved)
+    }
+
+    fn settle(
+        &self,
+        job: &mut Job,
+        outcome: Phase,
+        message: String,
+        unresolved: bool,
+    ) -> Result<()> {
         ensure!(outcome.terminal(), "invalid terminal outcome");
         job.stopped_phase = Some(job.phase);
         job.outcome = (!unresolved).then_some(outcome);
@@ -1012,6 +1072,8 @@ impl Worker<'_> {
                 && !job.unresolved
                 && (job.phase != Phase::Failed || Some(job.sequence) != latest)
                 && !self.release_retains(&job)?
+                && !notification::pending(self.paths, &job)
+                && !notification::job_has_running_hook(self.paths, &job)
             {
                 self.cleanup(&mut job)?;
             }

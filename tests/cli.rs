@@ -11,6 +11,7 @@ use git2::{Oid, Repository};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+mod notifications;
 #[path = "support/mod.rs"]
 mod test_support;
 

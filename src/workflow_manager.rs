@@ -329,6 +329,11 @@ impl Worker<'_> {
                 "Workflow {stage} awaits agent repair for {}",
                 job.effective_commit()
             ));
+            self.note_attention(
+                job,
+                crate::notification::Kind::AwaitingRepair,
+                "Manual repair required",
+            );
             return self.save(job, Phase::AwaitingRepair);
         }
         if !success {

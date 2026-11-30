@@ -18,7 +18,7 @@ telete \- queue committed repository workflows
 runs committed source from a local Git repository on macOS.
 A project JSON configuration selects the repository, initial private runtime
 directory, required check command, optional fix, analysis, repair, preparation,
-and deployment commands, and parameters.
+deployment, and notification commands, and parameters.
 Each submitted job starts from one exact commit in a private checkout.
 By default, projects under the same macOS account share one execution slot.
 See QUEUE MODES.
@@ -197,7 +197,8 @@ or is null when the slot is free.
 is true when this repository has eligible work and another repository holds
 the slot.
 With a job ID, display its retained result and, for a batched job, the shared
-release state. Queue-wide status lists shared release summaries under
+release state. Retained details include any notification event and hook result.
+Queue-wide status lists shared release summaries under
 .BR releases .
 An unavailable or pruned job is an operation error.
 .TP
@@ -421,6 +422,10 @@ and
 For new deployment jobs, the default is automatic integration into local main.
 See INTEGRATION BEFORE DEPLOYMENT.
 .TP
+.B notify
+Optional command object, frozen at submission. Use an absolute executable
+path. The timeout defaults to 30 seconds. See NOTIFICATIONS.
+.TP
 .B parameters
 JSON object passed unchanged through the execution context.
 The default is an empty object.
@@ -433,11 +438,11 @@ paths resolve against the configuration file's directory.
 They are normalized to absolute paths.
 Ignore the runtime directory in Git if it is inside the repository.
 .SS Command fields
-The same command object format applies to all stages.
+The same command object format applies to workflow stages and notifications.
 .TP
 .B program
-Required executable path, either absolute or normalized relative to the private
-checkout.
+Required executable path. A workflow stage accepts an absolute path or a path
+normalized relative to the private checkout.
 Relative paths must stay inside that checkout.
 A bare name such as
 .B check
@@ -472,7 +477,8 @@ against the configuration directory.
 .TP
 .B timeout_seconds
 Positive integer execution timeout in seconds.
-Omitted or null means no time limit.
+When omitted or null, workflow stages run without a time limit and
+notifications have a 30-second limit.
 On timeout, Telete terminates the command's process group and records failure.
 .PP
 Programs, arguments, and environment values cannot contain NUL.
@@ -755,7 +761,7 @@ not as a successful execution.
 The configured commands own their checks, output formats, credentials,
 deployment effects, and any stronger claim of domain success.
 .PP
-Configured commands use the same private checkout as their working directory.
+Workflow stages use the same private checkout as their working directory.
 They inherit the managed worker's environment at launch, with configured
 overrides and Telete's execution context.
 The private supervisor inherits the environment of the invocation that starts
@@ -767,7 +773,8 @@ Configure any required toolchain, caches, credentials, or environment in the
 project's commands; Telete imposes no filesystem sandbox or reproducibility
 guarantee.
 .PP
-Standard input is closed except during automatic, batch, and merge repair.
+Workflow stage standard input is closed except during automatic, batch, and
+merge repair.
 Standard output and standard error are captured separately, up to 16 MiB each,
 and decoded as UTF-8 with replacement for invalid bytes.
 Excess output is drained but not retained, and an output collection error makes
@@ -839,6 +846,91 @@ and the member field contains the checked member commit being merged.
 Telete defines no package or installation format for these outputs.
 Commands that need durable outputs must copy or publish them before runtime
 cleanup.
+.SH NOTIFICATIONS
+Set the optional
+.B notify
+command to run a project script when Telete records a new outcome requiring
+attention. Keep the executable available at its absolute path after any
+development checkout is removed.
+The worker runs the hook from a per-event directory in the job's private
+runtime, outside the workflow checkout, execution slot, and command gate.
+.PP
+Telete records a notification event for these outcomes when a hook is
+configured.
+.IP \(bu 2
+An individual job enters
+.B awaiting_repair
+after an eligible failure with automatic repair absent, disabled, or
+exhausted. A successful automatic repair still gets a fresh check, even after
+the final permitted attempt.
+.IP \(bu 2
+An accepted individual job records a known terminal failure.
+.IP \(bu 2
+A shared release attempt fails, including when a combined check fails after
+automatic repair is exhausted. The release leader's frozen hook handles shared
+events. Telete identifies the failing member when known and reuses an existing
+member event if the release reports the same failure.
+.IP \(bu 2
+An integration error requires action, such as correcting a dirty destination
+checkout before using
+.BR "merge job" .
+Configured manual approval follows the ordinary
+.B waiting_merge
+path.
+.IP \(bu 2
+A workflow execution becomes
+.B blocked
+because matching terminal evidence is missing.
+.PP
+The hook reads a JSON event from standard input. It contains the stable
+.BR id ,
+.BR kind ,
+.BR job ,
+.BR stage ,
+.BR reason ,
+and source
+.BR commit .
+The event kind is
+.BR awaiting_repair ,
+.BR job_failed ,
+.BR release_failed ,
+.BR integration_blocked ,
+or
+.BR execution_blocked .
+When available, the event includes a
+.B release
+ID, an
+.B operation
+ID,
+.B automatic_repair
+counts, a
+.B next_action
+verb, and an absolute
+.B diagnostics
+path to a retained stage log or command request.
+The script owns recipients, routing, and delivery.
+.PP
+The worker persists the event with the workflow outcome and records launch
+intent before invoking the hook. It can dispatch pending events after restart.
+A launch without terminal evidence remains uncertain and is never automatically
+replayed. A fresh failure after operator action can create another event.
+For the same source, a repeated merge attempt creates another event when the
+integration error changes.
+.PP
+Telete retains the latest event and hook result with the job.
+In JSON job status,
+.B notification.event
+contains the event and
+.B notification.delivery.state
+is
+.BR pending ,
+.BR running ,
+.BR succeeded ,
+.BR failed ,
+or
+.BR uncertain .
+Delivery includes the exit code, timeout, signal, and error when available.
+A hook error or timeout leaves the workflow outcome intact.
 .SH OUTPUT
 Operation results are JSON on standard output.
 Operation errors are written to standard error.
@@ -929,7 +1021,7 @@ to request cancellation explicitly.
 .SH ENVIRONMENT
 .TP
 .B TELETE_CONTEXT
-Set by Telete for configured commands; see EXECUTION.
+Set by Telete for workflow stages. See EXECUTION.
 .TP
 .B TELETE_*
 Reserved for Telete's context; unavailable as configured environment overrides.

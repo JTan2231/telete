@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::CommitId;
 use crate::process::{CommandSpec, ProcessResult};
 
+pub(crate) const DEFAULT_NOTIFY_TIMEOUT: u64 = 30;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkflowCommand {
@@ -198,6 +200,8 @@ pub(crate) struct Workflow {
     #[serde(default)]
     pub deploy: Option<WorkflowCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<WorkflowCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<BatchConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration: Option<IntegrationConfig>,
@@ -274,6 +278,13 @@ impl Workflow {
         if let Some(command) = &self.deploy {
             command.validate("deploy")?;
         }
+        if let Some(command) = &self.notify {
+            command.validate("notify")?;
+            ensure!(
+                command.program.is_absolute(),
+                "notify program must be an absolute path"
+            );
+        }
         if let Some(batch) = &self.batch {
             ensure!(self.deploy.is_some(), "batch requires deployment");
             batch.validate()?;
@@ -329,6 +340,8 @@ struct ProjectFile {
     prepare: Option<WorkflowCommand>,
     #[serde(default)]
     deploy: Option<WorkflowCommand>,
+    #[serde(default)]
+    notify: Option<WorkflowCommand>,
     #[serde(default)]
     batch: Option<BatchConfig>,
     #[serde(default)]
@@ -387,6 +400,12 @@ pub(crate) fn read(path: &Path) -> Result<ProjectConfig> {
         amend_repair: file.amend_repair,
         prepare: file.prepare,
         deploy: file.deploy,
+        notify: file.notify.map(|mut command| {
+            command
+                .timeout_seconds
+                .get_or_insert(DEFAULT_NOTIFY_TIMEOUT);
+            command
+        }),
         batch: file.batch,
         integration,
         parameters: file.parameters,

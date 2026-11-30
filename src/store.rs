@@ -138,6 +138,23 @@ impl Phase {
             Self::Cancelled => "cancelled",
         }
     }
+
+    pub(crate) fn stage(self) -> &'static str {
+        match self {
+            Self::Fixing => "fix",
+            Self::Analyzing => "analyze",
+            Self::Checking => "check",
+            Self::Repairing => "repair",
+            Self::Composing => "compose",
+            Self::RepairingMerge => "merge_repair",
+            Self::CheckingRelease => "release_check",
+            Self::RepairingRelease => "release_repair",
+            Self::Preparing => "prepare",
+            Self::Merging => "merge",
+            Self::Deploying => "deploy",
+            phase => phase.name(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -250,14 +267,14 @@ pub(crate) struct RepairHandoff {
     pub result: CommitId,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RepairUnavailable {
     NotConfigured,
     LimitExhausted,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct RepairBudget {
     pub used: usize,
     pub limit: u32,
@@ -317,6 +334,8 @@ pub(crate) struct Job {
     pub unresolved: bool,
     pub last_error: Option<String>,
     pub cleanup: Cleanup,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification: Option<crate::notification::Event>,
 }
 
 impl Job {
@@ -530,6 +549,9 @@ impl Job {
 
     pub(crate) fn output(&self) -> Result<serde_json::Value> {
         let mut value = serde_json::to_value(self)?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("notification");
+        }
         if self.resulting_commit.is_some() {
             value["result_ref"] = serde_json::json!(crate::git::result_ref(&self.id.0)?);
         }
@@ -949,6 +971,14 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn notification_jobs(&self) -> Result<Vec<Job>> {
+        Ok(self
+            .db
+            .prepare("SELECT * FROM jobs WHERE json_type(data,'$.notification')='object' ORDER BY sequence")?
+            .query_map([], Self::decode)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn has_unfinished_jobs(&self) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE phase NOT IN ('succeeded','failed','cancelled'))",
@@ -1219,6 +1249,7 @@ mod tests {
             unresolved: false,
             last_error: None,
             cleanup: Cleanup::default(),
+            notification: None,
         })
     }
 

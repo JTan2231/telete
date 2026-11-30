@@ -3,6 +3,7 @@ mod git;
 mod invocation;
 mod manager;
 mod model;
+mod notification;
 mod paths;
 mod process;
 mod repository_queue;

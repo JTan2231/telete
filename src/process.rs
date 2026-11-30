@@ -80,6 +80,21 @@ impl ProcessResult {
         }
         text
     }
+
+    pub(crate) fn failure_reason(&self) -> Option<String> {
+        if self.success() {
+            None
+        } else if self.timed_out {
+            Some("command timed out".into())
+        } else if let Some(signal) = self.signal {
+            Some(format!("command terminated by signal {signal}"))
+        } else if let Some(error) = self.start_error.as_ref().or(self.output_error.as_ref()) {
+            Some(error.clone())
+        } else {
+            self.exit_code
+                .map(|code| format!("command exited with status {code}"))
+        }
+    }
 }
 
 const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;

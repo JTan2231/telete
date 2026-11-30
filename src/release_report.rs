@@ -4,20 +4,7 @@ use super::{Context, Job, JobId, Paths, Phase, QueueMode, Result, Store, Value, 
 use crate::store::{ReleaseFailure, ReleaseReport};
 
 fn stopped_stage(job: &Job) -> &str {
-    match job.stopped_phase.unwrap_or(job.phase) {
-        Phase::Fixing => "fix",
-        Phase::Analyzing => "analyze",
-        Phase::Checking => "check",
-        Phase::Repairing => "repair",
-        Phase::Composing => "compose",
-        Phase::RepairingMerge => "merge_repair",
-        Phase::CheckingRelease => "release_check",
-        Phase::RepairingRelease => "release_repair",
-        Phase::Preparing => "prepare",
-        Phase::Merging => "merge",
-        Phase::Deploying => "deploy",
-        phase => phase.name(),
-    }
+    job.stopped_phase.unwrap_or(job.phase).stage()
 }
 
 fn failed_run(job: &Job) -> Option<&crate::workflow::StageRun> {
@@ -44,21 +31,10 @@ pub(super) fn live_report(leader: &Job, jobs: &[Job]) -> Result<ReleaseReport> {
             } else {
                 leader
             };
-        let reason = cause.last_error.clone().or_else(|| {
-            let result = &failed_run(cause)?.result;
-            if result.timed_out {
-                Some("command timed out".into())
-            } else if let Some(signal) = result.signal {
-                Some(format!("command terminated by signal {signal}"))
-            } else if let Some(error) = result.start_error.as_ref().or(result.output_error.as_ref())
-            {
-                Some(error.clone())
-            } else {
-                result
-                    .exit_code
-                    .map(|code| format!("command exited with status {code}"))
-            }
-        });
+        let reason = cause
+            .last_error
+            .clone()
+            .or_else(|| failed_run(cause)?.result.failure_reason());
         ReleaseFailure {
             job: cause.id.clone(),
             stage: stopped_stage(cause).into(),

@@ -475,11 +475,18 @@ impl Worker<'_> {
                         .iter()
                         .all(|job| job.phase.terminal() || job.phase == Phase::WaitingRelease);
                 if cancelled || failed {
-                    let stopped = members
-                        .iter()
-                        .find(|job| job.cancel_requested || job.phase.terminal())
-                        .map_or_else(|| leader.id.to_string(), |job| job.id.to_string());
-                    self.finish(
+                    let stopped = members.iter().find(|job| {
+                        if cancelled {
+                            job.cancel_requested || job.phase == Phase::Cancelled
+                        } else {
+                            job.phase == Phase::Failed
+                        }
+                    });
+                    if !cancelled && let Some(member) = stopped {
+                        self.note_failed_release(&mut leader, member);
+                    }
+                    let stopped = stopped.map_or(&leader.id, |job| &job.id).to_string();
+                    self.settle(
                         &mut leader,
                         if cancelled {
                             Phase::Cancelled
@@ -505,7 +512,7 @@ impl Worker<'_> {
                     member.release_commit.clone_from(&leader.release_commit);
                     member.merged_commit.clone_from(&leader.merged_commit);
                     member.merge_cleanup.clone_from(&leader.merge_cleanup);
-                    self.finish(
+                    self.settle(
                         &mut member,
                         leader.phase,
                         format!("Shared release {} {}", leader.id, leader.phase.name()),
