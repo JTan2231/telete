@@ -15,6 +15,8 @@ use crate::process::{self, CommandContext, CommandSpec, ProcessResult};
 use crate::store::Job;
 use crate::workflow::DEFAULT_WAKE_TIMEOUT;
 
+pub(crate) const REPAIR_WAIT_REASON: &str = "automatic repair is waiting for active wakes";
+
 fn directory(paths: &Paths, owner: &Job) -> PathBuf {
     paths.job(&owner.id.0).join("wake")
 }
@@ -146,6 +148,10 @@ pub(crate) fn job_has_running_hook(paths: &Paths, owner: &Job) -> bool {
         running(&directory.join(&id.0).join("process"))
     };
     check().unwrap_or(true)
+}
+
+pub(crate) fn has_running_hooks(paths: &Paths, jobs: &[Job]) -> bool {
+    jobs.iter().any(|job| job_has_running_hook(paths, job))
 }
 
 fn result_output(result: &ProcessResult) -> Value {

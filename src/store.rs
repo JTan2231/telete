@@ -114,6 +114,14 @@ impl Phase {
     pub(crate) fn terminal(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
+
+    pub(crate) fn automatic_repair(self) -> bool {
+        matches!(
+            self,
+            Self::Repairing | Self::RepairingMerge | Self::RepairingRelease
+        )
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -436,6 +444,10 @@ impl Job {
         )
     }
 
+    pub(crate) fn automatic_repair_pending(&self) -> bool {
+        self.phase.automatic_repair() && self.operation.is_none()
+    }
+
     pub(crate) fn release_repair_budget(&self) -> Option<RepairBudget> {
         let batch = self
             .workflow
@@ -600,6 +612,8 @@ impl Job {
                         "not_requested"
                     } else if (active || stopped) && self.unresolved {
                         "unresolved"
+                    } else if self.phase == phase && self.automatic_repair_pending() {
+                        "pending"
                     } else if composing && active {
                         "running"
                     } else if stage == "merge" && self.merged_commit.is_some() {

@@ -1,4 +1,4 @@
-.TH TELETE 1 "October 18, 2026" "Telete 0.8.2" "General Commands Manual"
+.TH TELETE 1 "October 18, 2026" "Telete 0.8.3" "General Commands Manual"
 .SH NAME
 telete \- queue committed repository workflows
 .SH SYNOPSIS
@@ -896,12 +896,26 @@ JSON job status shows the latest retained result under
 A frozen member's status reports the release leader's result.
 .PP
 .B wake
-is mutually exclusive with
+can be configured alongside
 .BR repair ,
 .BR batch.repair ,
 and
-.BR batch.merge_repair
-in the same configuration. Manual committed repair remains available.
+.BR batch.merge_repair .
+When an automatic repair is ready, it keeps its place in the workflow and
+waits for all previously admitted wakes in the repository to stop, including
+any follower wake still running after batch membership freezes. Telete skips
+beats due while repair waits or runs. The next eligible scheduled beat can run
+after repair ends. Each repository coordinates this independently, including
+in global queue mode.
+.PP
+Detailed job status gives a
+.B wait_reason
+while automatic repair waits for wakes. Release status reports
+.B wake
+in
+.BR release.blocker.kind .
+The attempt is counted when the repair execution is recorded. Manual committed
+repair remains available.
 .SH OUTPUT
 Operation results are JSON on standard output.
 Operation errors are written to standard error.

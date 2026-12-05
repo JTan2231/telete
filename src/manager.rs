@@ -252,6 +252,12 @@ fn job_status(paths: &Paths, store: &Store, id: &str) -> Result<Value> {
         } else {
             let job = store.job(id)?;
             let mut value = job.output()?;
+            if job.automatic_repair_pending()
+                && !job.cancel_requested
+                && wake::has_running_hooks(paths, &store.jobs()?)
+            {
+                value["wait_reason"] = json!(wake::REPAIR_WAIT_REASON);
+            }
             if job.release_id.is_none()
                 && let Some(wake) = wake::output(paths, &job)
             {
@@ -910,12 +916,14 @@ impl Worker<'_> {
     fn step(&self, job: &mut Job) -> Result<()> {
         job.cancel_requested = self.store.job(&job.id.0)?.cancel_requested;
         if job.cancel_requested && job.operation.is_none() && job.phase != Phase::Blocked {
-            return self.finish(
-                job,
-                Phase::Cancelled,
-                "Cancelled before the next command".into(),
-                false,
-            );
+            return self.cancel_before_command(job);
+        }
+        // The saved repair phase prevents any new wake admissions. Previously
+        // admitted wakes can belong to any retained job, even a settled one.
+        if job.automatic_repair_pending()
+            && wake::has_running_hooks(self.paths, &self.store.jobs()?)
+        {
+            return Ok(());
         }
         match job.phase {
             Phase::Starting => {
@@ -976,6 +984,15 @@ impl Worker<'_> {
             Phase::Blocked => Ok(()),
             _ => bail!("unexpected active phase: {:?}", job.phase),
         }
+    }
+
+    fn cancel_before_command(&self, job: &mut Job) -> Result<()> {
+        self.finish(
+            job,
+            Phase::Cancelled,
+            "Cancelled before the next command".into(),
+            false,
+        )
     }
 
     fn finish(
@@ -1096,6 +1113,20 @@ impl Worker<'_> {
                 "retained operation does not match current stage"
             );
             return Ok(false);
+        }
+        // Order repair admission against an operator cancellation after the
+        // wake wait. Release the lock before running the command.
+        let repair_admission = job
+            .phase
+            .automatic_repair()
+            .then(|| store::lock(&self.paths.root.join("admission.lock"), true))
+            .transpose()?;
+        if repair_admission.is_some() {
+            job.cancel_requested = self.store.job(&job.id.0)?.cancel_requested;
+            if job.cancel_requested {
+                self.cancel_before_command(job)?;
+                return Ok(false);
+            }
         }
         ensure!(
             !result.exists(),

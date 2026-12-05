@@ -302,13 +302,6 @@ impl Workflow {
                 command.program.is_absolute(),
                 "wake program must be an absolute path"
             );
-            ensure!(
-                self.repair.is_none()
-                    && !self.batch.as_ref().is_some_and(|batch| {
-                        batch.repair.is_some() || batch.merge_repair.is_some()
-                    }),
-                "wake is mutually exclusive with repair, batch.repair, and batch.merge_repair"
-            );
         }
         if let Some(batch) = &self.batch {
             ensure!(self.deploy.is_some(), "batch requires deployment");
@@ -528,29 +521,23 @@ mod tests {
     }
 
     #[test]
-    fn wake_requires_a_positive_interval_and_excludes_automatic_repair() -> Result<()> {
+    fn wake_validates_its_settings_and_allows_automatic_repair() -> Result<()> {
         let value = json!({
             "check": {"program": "check"},
             "analyze": {"program": "analyze"},
+            "repair": {"program": "repair"},
             "wake": {"program": "/bin/true"},
             "deploy": {"program": "deploy"},
-            "max_auto_repairs": 0,
             "batch": {
                 "target": "production", "base": "main",
                 "compose": {"program": "compose"},
                 "check": {"program": "release-check"},
-                "max_auto_repairs": 0,
+                "repair": {"program": "release-repair"},
+                "merge_repair": {"program": "merge-repair"},
             },
         });
         workflow(value.clone()).validate()?;
 
-        for path in ["/repair", "/batch/repair", "/batch/merge_repair"] {
-            let mut invalid = value.clone();
-            let (parent, field) = path.rsplit_once('/').unwrap();
-            invalid.pointer_mut(parent).unwrap()[field] = json!({"program": "repair"});
-            let error = workflow(invalid).validate().unwrap_err();
-            assert!(error.to_string().contains("wake is mutually exclusive"));
-        }
         let mut invalid = value.clone();
         invalid["wake_interval_seconds"] = json!(0);
         let error = workflow(invalid).validate().unwrap_err();

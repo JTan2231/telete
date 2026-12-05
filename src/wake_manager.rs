@@ -31,6 +31,7 @@ impl WakeScheduler {
         };
         // Hold the write reservation through launch registration, so a phase
         // change and cleanup cannot overtake a launch from this snapshot.
+        // Entering an automatic repair phase reserves priority over new wakes.
         self.store.transaction(|| {
             let jobs = self.store.jobs()?;
             let active = Store::active_job(&jobs)?;
@@ -38,6 +39,7 @@ impl WakeScheduler {
                 self.armed.clear();
                 return Ok(());
             }
+            let repairing = active.is_some_and(|job| job.phase.automatic_repair());
             let queue = WakeQueue {
                 jobs: &jobs,
                 active,
@@ -58,9 +60,11 @@ impl WakeScheduler {
                 let since = self.armed.get(&owner.id).copied().unwrap_or(now);
                 let interval = Duration::from_secs(owner.workflow.wake_interval_seconds);
                 let since = if now.duration_since(since) >= interval {
-                    let snapshot = queue.snapshot(owner)?;
-                    if let Err(error) = wake::launch(paths, owner, snapshot) {
-                        eprintln!("wake for {}: {error:#}", owner.id);
+                    if !repairing {
+                        let snapshot = queue.snapshot(owner)?;
+                        if let Err(error) = wake::launch(paths, owner, snapshot) {
+                            eprintln!("wake for {}: {error:#}", owner.id);
+                        }
                     }
                     now
                 } else {

@@ -2,6 +2,7 @@
 
 use super::{Context, Job, JobId, Paths, Phase, QueueMode, Result, Store, Value, Worker, json};
 use crate::store::{ReleaseFailure, ReleaseReport};
+use crate::wake;
 
 fn stopped_stage(job: &Job) -> &str {
     job.stopped_phase.unwrap_or(job.phase).stage()
@@ -125,6 +126,15 @@ fn blocker(
         }
         Phase::WaitingMerge => Ok(("wait", scheduling_blocker(paths, store, jobs, leader)?)),
         Phase::Blocked => Ok(("recover", job_blocker("unresolved", leader))),
+        _ if leader.automatic_repair_pending()
+            && !leader.cancel_requested
+            && wake::has_running_hooks(paths, jobs) =>
+        {
+            Ok((
+                "wait",
+                json!({"kind":"wake","reason":wake::REPAIR_WAIT_REASON}),
+            ))
+        }
         _ => Ok(("wait", Value::Null)),
     }
 }

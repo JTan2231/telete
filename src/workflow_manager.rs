@@ -247,6 +247,8 @@ impl Worker<'_> {
         }
         if self.begin_operation(job, operation.clone(), result_path.clone())? {
             broker::run(self.paths, &Self::workflow_key(job, &operation), &command)?;
+        } else if job.phase == Phase::Cancelled {
+            return Ok(());
         }
         self.reconcile_workflow(job)?;
         let run: StageRun = serde_json::from_slice(&fs::read(result_path)?)?;

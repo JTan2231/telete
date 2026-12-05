@@ -639,9 +639,18 @@ process has stopped. Hook failure and timeout leave the workflow outcome
 intact. Inspect the latest retained result with `telete --json status JOB`
 under `wake`. A frozen member's status reports the release leader's result.
 
-A config with `wake` cannot configure `repair`, `batch.repair`, or
-`batch.merge_repair`. Manual `repair JOB REVISION` can still resume a job
-that is awaiting a committed repair.
+Configure `wake` alongside `repair`, `batch.repair`, or `batch.merge_repair`.
+When an automatic repair is ready, it keeps its place in the workflow and
+waits for all previously admitted wakes in the repository to stop, including
+any follower wakes still running after batch membership freezes. Telete skips
+each beat that comes due while repair is waiting or running. The next eligible
+scheduled beat can run after repair ends. Each repository coordinates this
+independently, including in global queue mode.
+
+Detailed job status gives a `wait_reason` while automatic repair waits for
+wakes. Release status reports `wake` in `release.blocker.kind`. The attempt
+is counted when the repair execution is recorded. Manual `repair JOB REVISION`
+accepts an already-committed repair for a waiting job.
 
 ## Operate and recover work
 
