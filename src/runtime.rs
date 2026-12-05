@@ -59,12 +59,11 @@ fn detach(command: &mut Command) {
 
 /// Serializes startup against the supervisor's final empty-queue decision.
 pub(crate) fn ensure(paths: &Paths) -> Result<()> {
-    let lifecycle = paths::lock(&paths.root.join("lifecycle.lock"), true)?;
-    lifecycle.close_on_exec()?;
+    let _lifecycle = paths::lock_cloexec(&paths.root.join("lifecycle.lock"), true)?;
     if !manager::needs_worker(paths)? {
         return Ok(());
     }
-    let Some(owner) = paths::try_lock(&paths.root.join("supervisor.lock"))? else {
+    let Some(owner) = paths::try_lock_cloexec(&paths.root.join("supervisor.lock"))? else {
         return Ok(());
     };
     match fs::remove_file(paths.root.join("worker.json")) {
@@ -106,22 +105,31 @@ fn diagnostic(paths: &Paths, pid: Option<u32>, error: Option<&str>) -> Result<()
 }
 
 pub(crate) async fn supervise(paths: &Paths) -> Result<()> {
-    let Some(owner) = paths::try_lock(&paths.root.join("supervisor.lock"))? else {
+    let Some(owner) = paths::try_lock_cloexec(&paths.root.join("supervisor.lock"))? else {
         return Ok(());
     };
-    owner.close_on_exec()?;
+    let mut wakes = manager::WakeScheduler::open(paths)?;
     loop {
         let error = match spawn(paths, "internal-worker", "worker.log") {
             Ok(mut child) => {
                 diagnostic(paths, Some(child.id()), None)?;
-                let status = child.wait()?;
+                // The supervisor can dispatch wakes while the worker blocks
+                // in a command, without passing the worker's locks to hooks.
+                let status = loop {
+                    if let Some(status) = child.try_wait()? {
+                        break status;
+                    }
+                    if let Err(error) = wakes.tick(paths) {
+                        eprintln!("schedule wakes: {error:#}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                };
                 (!status.success()).then(|| format!("worker exited: {status}"))
             }
             Err(error) => Some(format!("{error:#}")),
         };
         diagnostic(paths, None, error.as_deref())?;
-        let lifecycle = paths::lock(&paths.root.join("lifecycle.lock"), true)?;
-        lifecycle.close_on_exec()?;
+        let lifecycle = paths::lock_cloexec(&paths.root.join("lifecycle.lock"), true)?;
         if !manager::needs_worker(paths)? {
             fs::remove_file(paths.root.join("worker.json"))?;
             // Release ownership while startup is still excluded. A concurrent

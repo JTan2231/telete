@@ -146,14 +146,12 @@ impl Worker<'_> {
             };
         }
         if let Err(error) = git::publish_branch(self.paths, repo, &destination, base, &candidate) {
-            let reason = format!("{error:#}");
-            job.last_error = Some(reason.clone());
+            job.last_error = Some(format!("{error:#}"));
             job.outcome_message = Some(format!(
                 "Could not advance {}; run telete merge {} after resolving the issue",
                 destination, job.id
             ));
             job.merge_requested = false;
-            self.note_attention(job, crate::notification::Kind::IntegrationBlocked, &reason);
             return self.save(job, Phase::WaitingMerge);
         }
         job.merged_commit = Some(candidate.clone());

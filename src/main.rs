@@ -3,7 +3,6 @@ mod git;
 mod invocation;
 mod manager;
 mod model;
-mod notification;
 mod paths;
 mod process;
 mod repository_queue;
@@ -13,6 +12,7 @@ mod store;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod test_support;
+mod wake;
 mod workflow;
 
 use anyhow::{Context, Result};

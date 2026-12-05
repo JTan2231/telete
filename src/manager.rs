@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 
 use crate::git;
 use crate::model::{CommitId, JobId};
-use crate::notification;
 use crate::paths::Paths;
 use crate::shared_queue::{Candidate, Queue, Slot};
 use crate::store::{self, Cleanup, Config, Job, Operation, Phase, RepairHandoff, Store};
+use crate::wake;
 use crate::workflow::{ProjectConfig, QueueMode, StageRun, Workflow};
 
 #[path = "batch_manager.rs"]
@@ -21,13 +21,14 @@ mod batch_manager;
 #[path = "integration_manager.rs"]
 mod integration_manager;
 pub(crate) use integration_manager::request_merge as merge;
-#[path = "notification_manager.rs"]
-mod notification_manager;
 #[path = "retry_manager.rs"]
 mod retry_manager;
 pub(crate) use retry_manager::request_retry as retry;
 #[path = "release_report.rs"]
 mod release_report;
+#[path = "wake_manager.rs"]
+mod wake_manager;
+pub(crate) use wake_manager::WakeScheduler;
 #[path = "workflow_manager.rs"]
 mod workflow_manager;
 
@@ -89,6 +90,7 @@ fn submit_in(
         commit,
         workflow,
     );
+    job.submission_worktree = Some(git::repository(paths, repo)?);
     if job.workflow.integration().is_some() {
         job.development_worktree = git::development_worktree(paths, repo, &job.commit)?;
     }
@@ -173,6 +175,7 @@ fn new_job(id: JobId, commit: CommitId, workflow: Workflow) -> Job {
         merge_requested: false,
         merge_cleanup: Vec::new(),
         development_worktree: None,
+        submission_worktree: None,
         workflow,
         runs: Vec::new(),
         operation: None,
@@ -182,7 +185,6 @@ fn new_job(id: JobId, commit: CommitId, workflow: Workflow) -> Job {
         unresolved: false,
         last_error: None,
         cleanup: Cleanup::default(),
-        notification: None,
     }
 }
 
@@ -250,8 +252,10 @@ fn job_status(paths: &Paths, store: &Store, id: &str) -> Result<Value> {
         } else {
             let job = store.job(id)?;
             let mut value = job.output()?;
-            if let Some(notice) = notification::output(paths, &job)? {
-                value["notification"] = notice;
+            if job.release_id.is_none()
+                && let Some(wake) = wake::output(paths, &job)
+            {
+                value["wake"] = wake;
             }
             value
         };
@@ -278,28 +282,10 @@ fn job_status(paths: &Paths, store: &Store, id: &str) -> Result<Value> {
             store.completion_list()?
         };
         value["release"] = release_report::output(paths, store, &jobs, &completions, &release)?;
-        let failed_member = value["release"]["failure"]["job"]
-            .as_str()
-            .filter(|failed| *failed != release.0)
-            .and_then(|failed| jobs.iter().find(|job| job.id.0 == failed));
-        if let Some(member) = failed_member
-            && let Some(event) = &member.notification
-            && event.kind == notification::Kind::JobFailed
-            && (value["notification"].is_null() || id == release.0)
+        if let Some(leader) = jobs.iter().find(|job| job.id == release)
+            && let Some(wake) = wake::output(paths, leader)
         {
-            if let Some(notice) = notification::output(paths, member)? {
-                value["notification"] = notice;
-            }
-        } else if value["notification"].is_null()
-            && let Some(leader) = jobs.iter().find(|job| job.id == release)
-            && leader
-                .notification
-                .as_ref()
-                .and_then(|event| event.release.as_ref())
-                == Some(&release)
-            && let Some(notice) = notification::output(paths, leader)?
-        {
-            value["notification"] = notice;
+            value["wake"] = wake;
         }
         Ok(value)
     })
@@ -717,7 +703,7 @@ fn needs_worker_in(paths: &Paths, store: &Store) -> Result<bool> {
         return Ok(true);
     }
     for job in &jobs {
-        if notification::pending(paths, job)
+        if wake::job_has_running_hook(paths, job)
             || retry_manager::awaiting_retry_recipe(store, &jobs, job)?
         {
             return Ok(true);
@@ -880,7 +866,6 @@ impl Worker<'_> {
 
     fn tick(&mut self) -> Result<Value> {
         self.settle_releases()?;
-        self.dispatch_notifications();
         self.cleanup_settled()?;
         let Some(mut job) = self.claim()? else {
             self.forget_idle()?;
@@ -906,7 +891,6 @@ impl Worker<'_> {
             self.release_slot()?;
         }
         self.settle_releases()?;
-        self.dispatch_notifications();
         self.cleanup_settled()?;
         if job.phase.terminal() {
             self.forget_idle()?;
@@ -1001,29 +985,6 @@ impl Worker<'_> {
         message: String,
         unresolved: bool,
     ) -> Result<()> {
-        if unresolved {
-            self.note_attention(job, notification::Kind::ExecutionBlocked, &message);
-        } else if outcome == Phase::Failed {
-            self.note_attention(
-                job,
-                if job.batch.is_some() {
-                    notification::Kind::ReleaseFailed
-                } else {
-                    notification::Kind::JobFailed
-                },
-                &message,
-            );
-        }
-        self.settle(job, outcome, message, unresolved)
-    }
-
-    fn settle(
-        &self,
-        job: &mut Job,
-        outcome: Phase,
-        message: String,
-        unresolved: bool,
-    ) -> Result<()> {
         ensure!(outcome.terminal(), "invalid terminal outcome");
         job.stopped_phase = Some(job.phase);
         job.outcome = (!unresolved).then_some(outcome);
@@ -1072,8 +1033,7 @@ impl Worker<'_> {
                 && !job.unresolved
                 && (job.phase != Phase::Failed || Some(job.sequence) != latest)
                 && !self.release_retains(&job)?
-                && !notification::pending(self.paths, &job)
-                && !notification::job_has_running_hook(self.paths, &job)
+                && !wake::job_has_running_hook(self.paths, &job)
             {
                 self.cleanup(&mut job)?;
             }

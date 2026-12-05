@@ -144,10 +144,35 @@ impl FileLock {
         rustix::io::fcntl_setfd(&self.file, rustix::io::FdFlags::CLOEXEC)?;
         Ok(())
     }
+
+    /// Pass this lock to one child while other concurrent launches cannot
+    /// inherit it from the parent.
+    #[allow(unsafe_code)]
+    pub(crate) fn inherit_in_child(&self, command: &mut std::process::Command) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+
+        let file = self.file.try_clone()?;
+        // SAFETY: the closure owns the descriptor and calls only the
+        // async-signal-safe fcntl operation before exec.
+        unsafe {
+            command.pre_exec(move || {
+                rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).map_err(Into::into)
+            });
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn try_lock(path: &Path) -> Result<Option<FileLock>> {
-    match lock(path, false) {
+    optional_lock(lock(path, false))
+}
+
+pub(crate) fn try_lock_cloexec(path: &Path) -> Result<Option<FileLock>> {
+    optional_lock(lock_cloexec(path, false))
+}
+
+fn optional_lock(result: Result<FileLock>) -> Result<Option<FileLock>> {
+    match result {
         Ok(owner) => Ok(Some(owner)),
         Err(error)
             if error
@@ -161,6 +186,14 @@ pub(crate) fn try_lock(path: &Path) -> Result<Option<FileLock>> {
 }
 
 pub(crate) fn lock(path: &Path, blocking: bool) -> Result<FileLock> {
+    let owner = lock_cloexec(path, blocking)?;
+    // Retain process ownership through child execution. Closing the parent's
+    // descriptor does not release an inherited flock while a child holds it.
+    rustix::io::fcntl_setfd(&owner.file, rustix::io::FdFlags::empty())?;
+    Ok(owner)
+}
+
+pub(crate) fn lock_cloexec(path: &Path, blocking: bool) -> Result<FileLock> {
     ensure_private(path.parent().context("lock has no parent")?)?;
     let file = OpenOptions::new()
         .read(true)
@@ -182,9 +215,6 @@ pub(crate) fn lock(path: &Path, blocking: bool) -> Result<FileLock> {
         file.try_lock_exclusive()
             .with_context(|| format!("operation already owned: {}", path.display()))?;
     }
-    // Retain process ownership through child execution. Closing the parent's
-    // descriptor does not release an inherited flock while a child holds it.
-    rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty())?;
     Ok(FileLock { file })
 }
 
@@ -208,5 +238,27 @@ mod tests {
         assert!(lock(&path, false).is_err());
         assert!(child.wait().unwrap().success());
         assert!(lock(&path, false).is_ok());
+    }
+
+    #[test]
+    fn selected_child_inherits_lock_without_leaking_to_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("private/owner.lock");
+        let owner = lock_cloexec(&path, false).unwrap();
+        let mut executor = Command::new("/bin/sleep");
+        executor.arg("10");
+        owner.inherit_in_child(&mut executor).unwrap();
+        let mut selected = executor.spawn().unwrap();
+        let mut sibling = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        drop(executor);
+        drop(owner);
+
+        let held_by_selected = try_lock_cloexec(&path).unwrap().is_none();
+        selected.kill().unwrap();
+        selected.wait().unwrap();
+        let released = try_lock_cloexec(&path).unwrap().is_some();
+        sibling.kill().unwrap();
+        sibling.wait().unwrap();
+        assert!(held_by_selected && released);
     }
 }

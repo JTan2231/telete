@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::CommitId;
 use crate::process::{CommandSpec, ProcessResult};
 
-pub(crate) const DEFAULT_NOTIFY_TIMEOUT: u64 = 30;
+pub(crate) const DEFAULT_WAKE_TIMEOUT: u64 = 30;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +93,15 @@ fn default_max_auto_repairs() -> u32 {
 #[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
 fn is_default_max_auto_repairs(limit: &u32) -> bool {
     *limit == default_max_auto_repairs()
+}
+
+pub(crate) fn default_wake_interval_seconds() -> u64 {
+    180
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes the field by reference.
+fn is_default_wake_interval_seconds(interval: &u64) -> bool {
+    *interval == default_wake_interval_seconds()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -200,7 +209,12 @@ pub(crate) struct Workflow {
     #[serde(default)]
     pub deploy: Option<WorkflowCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notify: Option<WorkflowCommand>,
+    pub wake: Option<WorkflowCommand>,
+    #[serde(
+        default = "default_wake_interval_seconds",
+        skip_serializing_if = "is_default_wake_interval_seconds"
+    )]
+    pub wake_interval_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<BatchConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,11 +292,22 @@ impl Workflow {
         if let Some(command) = &self.deploy {
             command.validate("deploy")?;
         }
-        if let Some(command) = &self.notify {
-            command.validate("notify")?;
+        ensure!(
+            self.wake_interval_seconds > 0,
+            "wake_interval_seconds must be positive"
+        );
+        if let Some(command) = &self.wake {
+            command.validate("wake")?;
             ensure!(
                 command.program.is_absolute(),
-                "notify program must be an absolute path"
+                "wake program must be an absolute path"
+            );
+            ensure!(
+                self.repair.is_none()
+                    && !self.batch.as_ref().is_some_and(|batch| {
+                        batch.repair.is_some() || batch.merge_repair.is_some()
+                    }),
+                "wake is mutually exclusive with repair, batch.repair, and batch.merge_repair"
             );
         }
         if let Some(batch) = &self.batch {
@@ -341,7 +366,9 @@ struct ProjectFile {
     #[serde(default)]
     deploy: Option<WorkflowCommand>,
     #[serde(default)]
-    notify: Option<WorkflowCommand>,
+    wake: Option<WorkflowCommand>,
+    #[serde(default = "default_wake_interval_seconds")]
+    wake_interval_seconds: u64,
     #[serde(default)]
     batch: Option<BatchConfig>,
     #[serde(default)]
@@ -400,12 +427,11 @@ pub(crate) fn read(path: &Path) -> Result<ProjectConfig> {
         amend_repair: file.amend_repair,
         prepare: file.prepare,
         deploy: file.deploy,
-        notify: file.notify.map(|mut command| {
-            command
-                .timeout_seconds
-                .get_or_insert(DEFAULT_NOTIFY_TIMEOUT);
+        wake: file.wake.map(|mut command| {
+            command.timeout_seconds.get_or_insert(DEFAULT_WAKE_TIMEOUT);
             command
         }),
+        wake_interval_seconds: file.wake_interval_seconds,
         batch: file.batch,
         integration,
         parameters: file.parameters,
@@ -466,6 +492,83 @@ mod tests {
     #[test]
     fn deployment_does_not_require_preparation() -> Result<()> {
         workflow(json!({"check":{"program":"check"},"deploy":{"program":"deploy"}})).validate()
+    }
+
+    #[test]
+    fn project_freezes_wake_settings_and_rejects_unknown_notify() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("telete.json");
+        let mut value = json!({
+            "repo": ".", "state": ".telete",
+            "check": {"program": "check"},
+            "wake": {"program": "/bin/true"},
+        });
+        std::fs::write(&path, serde_json::to_vec(&value)?)?;
+        let defaults = read(&path)?.workflow;
+        assert_eq!(defaults.wake_interval_seconds, 180);
+        assert_eq!(defaults.wake.unwrap().timeout_seconds, Some(30));
+
+        value["wake_interval_seconds"] = json!(12);
+        value["wake"]["timeout_seconds"] = json!(7);
+        std::fs::write(&path, serde_json::to_vec(&value)?)?;
+        let selected = read(&path)?.workflow;
+        assert_eq!(selected.wake_interval_seconds, 12);
+        assert_eq!(selected.wake.as_ref().unwrap().timeout_seconds, Some(7));
+        assert_eq!(
+            serde_json::from_value::<Workflow>(serde_json::to_value(&selected)?)?,
+            selected
+        );
+
+        value.as_object_mut().unwrap().remove("wake");
+        value["notify"] = json!({"program": "/bin/true"});
+        std::fs::write(&path, serde_json::to_vec(&value)?)?;
+        let error = read(&path).unwrap_err();
+        assert!(format!("{error:#}").contains("unknown field `notify`"));
+        Ok(())
+    }
+
+    #[test]
+    fn wake_requires_a_positive_interval_and_excludes_automatic_repair() -> Result<()> {
+        let value = json!({
+            "check": {"program": "check"},
+            "analyze": {"program": "analyze"},
+            "wake": {"program": "/bin/true"},
+            "deploy": {"program": "deploy"},
+            "max_auto_repairs": 0,
+            "batch": {
+                "target": "production", "base": "main",
+                "compose": {"program": "compose"},
+                "check": {"program": "release-check"},
+                "max_auto_repairs": 0,
+            },
+        });
+        workflow(value.clone()).validate()?;
+
+        for path in ["/repair", "/batch/repair", "/batch/merge_repair"] {
+            let mut invalid = value.clone();
+            let (parent, field) = path.rsplit_once('/').unwrap();
+            invalid.pointer_mut(parent).unwrap()[field] = json!({"program": "repair"});
+            let error = workflow(invalid).validate().unwrap_err();
+            assert!(error.to_string().contains("wake is mutually exclusive"));
+        }
+        let mut invalid = value.clone();
+        invalid["wake_interval_seconds"] = json!(0);
+        let error = workflow(invalid).validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("wake_interval_seconds must be positive")
+        );
+
+        let mut invalid = value;
+        invalid["wake"]["program"] = json!("wake");
+        let error = workflow(invalid).validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("wake program must be an absolute path")
+        );
+        Ok(())
     }
 
     #[test]

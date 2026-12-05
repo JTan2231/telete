@@ -154,12 +154,7 @@ impl Worker<'_> {
                 .context("pending release lost a member")?;
             let ready = job.phase == Phase::WaitingRelease
                 && !job.cancel_requested
-                && (combined
-                    || job.runs.iter().any(|run| {
-                        run.stage == "check"
-                            && run.commit == *job.effective_commit()
-                            && run.result.success()
-                    }));
+                && (combined || job.has_passing_check());
             if !ready {
                 if matches!(job.phase, Phase::AwaitingRepair | Phase::Blocked) {
                     return Ok(Some(job));
@@ -482,11 +477,8 @@ impl Worker<'_> {
                             job.phase == Phase::Failed
                         }
                     });
-                    if !cancelled && let Some(member) = stopped {
-                        self.note_failed_release(&mut leader, member);
-                    }
                     let stopped = stopped.map_or(&leader.id, |job| &job.id).to_string();
-                    self.settle(
+                    self.finish(
                         &mut leader,
                         if cancelled {
                             Phase::Cancelled
@@ -512,7 +504,7 @@ impl Worker<'_> {
                     member.release_commit.clone_from(&leader.release_commit);
                     member.merged_commit.clone_from(&leader.merged_commit);
                     member.merge_cleanup.clone_from(&leader.merge_cleanup);
-                    self.settle(
+                    self.finish(
                         &mut member,
                         leader.phase,
                         format!("Shared release {} {}", leader.id, leader.phase.name()),

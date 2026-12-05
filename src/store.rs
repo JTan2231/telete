@@ -223,6 +223,8 @@ pub(crate) struct RetryMember {
     pub checked: Option<RecheckSource>,
     pub workflow: Workflow,
     pub development_worktree: Option<crate::git::DevelopmentWorktree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_worktree: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -325,6 +327,8 @@ pub(crate) struct Job {
     pub merge_cleanup: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub development_worktree: Option<crate::git::DevelopmentWorktree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_worktree: Option<PathBuf>,
     pub workflow: Workflow,
     pub runs: Vec<StageRun>,
     pub operation: Option<Operation>,
@@ -334,8 +338,6 @@ pub(crate) struct Job {
     pub unresolved: bool,
     pub last_error: Option<String>,
     pub cleanup: Cleanup,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notification: Option<crate::notification::Event>,
 }
 
 impl Job {
@@ -345,6 +347,12 @@ impl Job {
 
     pub(crate) fn effective_commit(&self) -> &CommitId {
         self.resulting_commit.as_ref().unwrap_or(&self.commit)
+    }
+
+    pub(crate) fn has_passing_check(&self) -> bool {
+        self.runs.iter().any(|run| {
+            run.stage == "check" && run.commit == *self.effective_commit() && run.result.success()
+        })
     }
 
     pub(crate) fn pending_repair(&self) -> Option<(&CommitId, &CommitId)> {
@@ -550,7 +558,7 @@ impl Job {
     pub(crate) fn output(&self) -> Result<serde_json::Value> {
         let mut value = serde_json::to_value(self)?;
         if let Some(fields) = value.as_object_mut() {
-            fields.remove("notification");
+            fields.remove("submission_worktree");
         }
         if self.resulting_commit.is_some() {
             value["result_ref"] = serde_json::json!(crate::git::result_ref(&self.id.0)?);
@@ -971,12 +979,13 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn notification_jobs(&self) -> Result<Vec<Job>> {
-        Ok(self
-            .db
-            .prepare("SELECT * FROM jobs WHERE json_type(data,'$.notification')='object' ORDER BY sequence")?
-            .query_map([], Self::decode)?
-            .collect::<rusqlite::Result<_>>()?)
+    pub(crate) fn has_wake_jobs(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE phase NOT IN ('succeeded','failed','cancelled')
+             AND json_type(data,'$.workflow.wake')='object')",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     pub(crate) fn has_unfinished_jobs(&self) -> Result<bool> {
@@ -1237,6 +1246,7 @@ mod tests {
             merge_requested: false,
             merge_cleanup: Vec::new(),
             development_worktree: None,
+            submission_worktree: None,
             workflow: serde_json::from_value(serde_json::json!({
                 "check": {"program": "/bin/true"},
                 "parameters": {"debug": "private-run-diagnostic-sentinel"},
@@ -1249,7 +1259,6 @@ mod tests {
             unresolved: false,
             last_error: None,
             cleanup: Cleanup::default(),
-            notification: None,
         })
     }
 

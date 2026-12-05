@@ -145,9 +145,14 @@ fn prepare_context(paths: &Paths, spec: &CommandSpec) -> Result<()> {
         .path
         .to_str()
         .context("context path must be UTF-8")?;
+    let variable = if spec.env.contains_key("TELETE_WAKE_CONTEXT") {
+        "TELETE_WAKE_CONTEXT"
+    } else {
+        "TELETE_CONTEXT"
+    };
     ensure!(
-        spec.env.get("TELETE_CONTEXT").map(String::as_str) == Some(context_path),
-        "TELETE_CONTEXT must match the retained context path"
+        spec.env.get(variable).map(String::as_str) == Some(context_path),
+        "{variable} must match the retained context path"
     );
     let parent = context.path.parent().context("context has no parent")?;
     paths::ensure_private(parent)?;
@@ -428,7 +433,7 @@ pub(crate) fn supervise(
     );
     paths::ensure_private(directory)?;
     let request_path = directory.join("request.json");
-    let _admission = paths::lock(&directory.join("admission.lock"), true)?;
+    let admission = paths::lock_cloexec(&directory.join("admission.lock"), true)?;
     if request_path.exists() {
         let saved: CommandSpec = serde_json::from_slice(&std::fs::read(&request_path)?)?;
         ensure!(
@@ -461,6 +466,7 @@ pub(crate) fn supervise(
                 result: result.clone(),
             },
         )?;
+        drop(admission);
         Ok(result)
     }
     #[cfg(not(test))]
@@ -470,7 +476,8 @@ pub(crate) fn supervise(
             .append(true)
             .open(directory.join("supervisor.log"))?;
         log.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        let mut child = Command::new(std::env::current_exe()?)
+        let mut executor = Command::new(std::env::current_exe()?);
+        executor
             .args(["internal-execute", "--state"])
             .arg(&paths.root)
             .arg("--directory")
@@ -478,8 +485,9 @@ pub(crate) fn supervise(
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
-            .process_group(0)
-            .spawn()?;
+            .process_group(0);
+        admission.inherit_in_child(&mut executor)?;
+        let mut child = executor.spawn()?;
         paths::atomic_json(
             &directory.join("supervisor.json"),
             &serde_json::json!({"schema":1,"pid":child.id()}),

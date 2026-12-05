@@ -11,8 +11,6 @@ use git2::{Oid, Repository};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-#[path = "cli/notifications.rs"]
-mod notifications;
 #[path = "cli/operations.rs"]
 mod operations;
 #[path = "cli/recovery.rs"]
@@ -24,6 +22,8 @@ mod releases;
 mod scheduling;
 #[path = "support/mod.rs"]
 mod test_support;
+#[path = "cli/wakes.rs"]
+mod wakes;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 

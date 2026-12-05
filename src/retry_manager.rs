@@ -112,6 +112,8 @@ fn admit_members(
         job.shared_order = order;
         job.development_worktree
             .clone_from(&member.development_worktree);
+        job.submission_worktree
+            .clone_from(&member.submission_worktree);
         if combined {
             job.phase = Phase::WaitingRelease;
         } else {
@@ -190,11 +192,7 @@ impl Worker<'_> {
                 commit: job.commit.clone(),
                 checked: if combined {
                     None
-                } else if job.runs.iter().any(|run| {
-                    run.stage == "check"
-                        && run.commit == *job.effective_commit()
-                        && run.result.success()
-                }) {
+                } else if job.has_passing_check() {
                     Some(RecheckSource {
                         commit: job.effective_commit().clone(),
                         analyzed: job.analyzed_commit.clone(),
@@ -205,6 +203,7 @@ impl Worker<'_> {
                 },
                 workflow: job.workflow.clone(),
                 development_worktree: job.development_worktree.clone(),
+                submission_worktree: job.submission_worktree.clone(),
             })
             .collect();
         let recipe = ReleaseRetry {

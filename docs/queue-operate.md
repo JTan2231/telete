@@ -3,7 +3,7 @@
 Telete runs committed repository workflows on macOS. By default, projects
 under the same macOS account share one serial queue. The project config selects
 one required check command and optional fix, analysis, repair, preparation,
-deployment, and notification commands. Telete owns scheduling and execution
+deployment, and wake commands. Telete owns scheduling and execution
 records. Configured commands own the meaning of their checks, outputs, and
 deployment effects.
 
@@ -200,7 +200,8 @@ The supported workflow fields are:
 | `deploy` | absent | Run after successful preceding stages. |
 | `batch` | absent | Combine compatible deployment requests before preparation and deployment. |
 | `integration` | automatic into `main` for deployments | Publish the exact release source on a local branch before deploying. |
-| `notify` | absent | Run a project script when Telete records a new outcome requiring attention. |
+| `wake` | absent | Run a project script periodically while work can progress. |
+| `wake_interval_seconds` | `180` | Set the positive interval between wake calls. |
 | `parameters` | `{}` | Pass the supplied object unchanged to commands. |
 
 The normal order is optional fixes, optional analysis, check, optional release
@@ -218,7 +219,7 @@ overrides, and optional `timeout_seconds`. Arguments default to an empty array
 and overrides to an empty object. A supplied timeout must be positive. Workflow
 stages run in the private checkout and use an unbounded timeout when it is
 omitted or null. Their programs can be absolute executable paths or normalized
-paths relative to that checkout. See [notifications](#notify-when-work-needs-attention)
+paths relative to that checkout. See [periodic wakes](#wake-while-work-can-progress)
 for the hook's working directory and timeout. The selected config authorizes
 the commands it names.
 
@@ -600,54 +601,47 @@ build that supports the selected hook.
 Use `cancel JOB` to discard a waiting job at its safe boundary. Use `recover JOB`
 to reconcile an uncertain command using matching terminal evidence.
 
-## Notify when work needs attention
+## Wake while work can progress
 
-Set the optional `notify` command in the project config, for example
-`"notify": {"program": "/usr/local/bin/telete-notify"}`. Submission saves the
-command settings with the job. Use an absolute executable path that remains
-available after a development checkout is removed. The hook runs from a
-per-event directory in the job's private runtime, outside the workflow
-checkout, execution slot, and command gate. Its timeout defaults to 30 seconds.
+Set `wake` to a command object such as `{"program": "/usr/local/bin/telete-wake"}`.
+Use an absolute executable path that remains available after a development
+checkout is removed. Submission saves the command and `wake_interval_seconds`
+with the job. The interval defaults to 180 seconds. The hook runs from a
+private runtime directory, outside the workflow checkout, execution slot, and
+command gate. Its timeout defaults to 30 seconds.
 
-Telete creates an event for these newly recorded outcomes when a hook is
-configured.
+The first wake is due after one interval of eligibility. Jobs can wake while
+queued for normal capacity, actively running, or waiting for batch members
+that can still progress. Wake calls suspend when progress requires manual
+repair, manual integration, recovery, or release of a queue hold. A pause or
+maintenance hold prevents new claims and allows already-running work to
+continue waking. When stalled work can progress again, a fresh interval
+starts. Wake calls end when work settles.
 
-- An individual job enters `awaiting_repair` after an eligible failure with
-  automatic repair absent, disabled, or exhausted. A successful automatic
-  repair still gets a fresh check, even after the last permitted attempt.
-- An accepted individual job fails with a known terminal outcome, such as a
-  failed repair command, an invalid repair commit, or a deployment failure.
-- A shared release attempt fails, including when a combined check fails after
-  exhausting automatic repair. The release leader's saved hook handles shared
-  events, with the failing member identified when known. The release reuses
-  an existing member event if it reports that same failure.
-- An integration error requires operator action. For a dirty destination
-  checkout, correct it and run `merge JOB`. Configured manual approval
-  follows the ordinary `waiting_merge` path.
-- A workflow execution becomes `blocked` because its matching terminal
-  evidence is missing. The event identifies the operation to inspect.
+Jobs use their own hook and interval until batch membership freezes. The
+release leader then owns wakes for the whole batch and keeps its next due
+time when eligible. A leader without `wake` leaves the batch silent. Follower
+calls already in flight can finish.
 
-The hook reads a JSON event from standard input. The event includes a stable
-`id`, `kind`, `job`, `stage`, `reason`, and source `commit`. Event kinds are
-`awaiting_repair`, `job_failed`, `release_failed`, `integration_blocked`, and
-`execution_blocked`. When available, the event also includes a `release` ID,
-an `operation` ID, `automatic_repair` counts, a `next_action` verb such as
-`repair`, `merge`, `recover`, or `retry`, and an absolute `diagnostics` path
-to a retained stage log or command request. The project script chooses
-recipients, routing, and delivery.
+`TELETE_WAKE_CONTEXT` is the absolute path to a private JSON snapshot for the
+invocation. It contains `owner_job_id`, `phase`, `release_id` when batched,
+and `members` in queue order. Each member contains `job_id`, the full
+`submitted_commit`, and `worktree_path`, the absolute source worktree path
+recorded at submission. That path can move or disappear. `resulting_commit`
+and `composition_commit` identify the known effective job source and the
+selected input to release composition. Unavailable values are null. A solo
+wake has one member.
 
-The worker persists the event with the workflow outcome and records launch
-intent before invoking the hook. After a restart it can dispatch pending
-events. A launch without terminal evidence remains uncertain and is never
-automatically replayed. A fresh failure after operator action can create
-another event. For the same source, repeated merge attempts create another
-event when the integration error changes.
+Telete skips missed calls and allows one in-flight invocation per owner.
+It records each invocation before launch. An uncertain invocation remains
+recorded through restart. Future calls wait until Telete confirms the old
+process has stopped. Hook failure and timeout leave the workflow outcome
+intact. Inspect the latest retained result with `telete --json status JOB`
+under `wake`. A frozen member's status reports the release leader's result.
 
-Telete retains the latest event and hook result with the job. In
-`telete --json status JOB`, `notification.event` contains the event and
-`notification.delivery.state` is `pending`, `running`, `succeeded`, `failed`,
-or `uncertain`. Delivery includes the exit code, timeout, signal, and error
-when available. Hook failure or timeout leaves the workflow outcome intact.
+A config with `wake` cannot configure `repair`, `batch.repair`, or
+`batch.merge_repair`. Manual `repair JOB REVISION` can still resume a job
+that is awaiting a committed repair.
 
 ## Operate and recover work
 
