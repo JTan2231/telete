@@ -16,6 +16,9 @@ use crate::store::{self, Cleanup, Config, Job, Operation, Phase, RepairHandoff, 
 use crate::wake;
 use crate::workflow::{ProjectConfig, QueueMode, StageRun, Workflow};
 
+#[path = "activity_reasons.rs"]
+mod activity_reasons;
+pub(crate) use activity_reasons::{ActionKind, ActivityAction, ActivityReasons, WaitReason};
 #[path = "batch_manager.rs"]
 mod batch_manager;
 #[path = "integration_manager.rs"]
@@ -23,9 +26,10 @@ mod integration_manager;
 pub(crate) use integration_manager::request_merge as merge;
 #[path = "retry_manager.rs"]
 mod retry_manager;
-pub(crate) use retry_manager::request_retry as retry;
+pub(crate) use retry_manager::{awaiting_retry_recipe, request_retry as retry};
 #[path = "release_report.rs"]
 mod release_report;
+pub(crate) use release_report::live_release_failure;
 #[path = "wake_manager.rs"]
 mod wake_manager;
 pub(crate) use wake_manager::WakeScheduler;
@@ -188,7 +192,7 @@ fn new_job(id: JobId, commit: CommitId, workflow: Workflow) -> Job {
     }
 }
 
-fn queue_mode(store: &Store) -> Result<QueueMode> {
+pub(crate) fn queue_mode(store: &Store) -> Result<QueueMode> {
     // Jobs admitted by older versions have no shared order and drain in
     // repository mode before this repository can use the shared queue.
     Ok(store.get("queue_mode")?.unwrap_or(QueueMode::Repository))

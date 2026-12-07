@@ -1,4 +1,4 @@
-.TH TELETE 1 "October 18, 2026" "Telete 0.8.3" "General Commands Manual"
+.TH TELETE 1 "October 18, 2026" "Telete 0.8.4" "General Commands Manual"
 .SH NAME
 telete \- queue committed repository workflows
 .SH SYNOPSIS
@@ -201,6 +201,26 @@ release state. Retained details include the latest wake result when available.
 Queue-wide status lists shared release summaries under
 .BR releases .
 An unavailable or pruned job is an operation error.
+.TP
+.B activity \-\-json \fR[\fB\-\-all\fR] [\fB\-\-include-config \fIfile\fR] [\fB\-\-follow\fR]
+Report queue activity as newline-delimited JSON.
+The required project config selects the first queue.
+.B \-\-all
+also discovers queues in this macOS account's private queue catalog and the
+shared scheduler's current registrations.
+Repeat
+.BI \-\-include-config " file"
+with
+.B \-\-all
+to add queues by config.
+Activity reads the config's repo, state, and queue fields and follows Git's
+common-directory binding for linked worktrees and alternate configs.
+An older idle queue can be absent from the catalog and scheduler. Supply its
+config to observe it now, or make a later queue mutation to register it.
+.B \-\-follow
+repeats discovery and observation one second after each refresh completes.
+Ctrl-C ends observation without cancelling work.
+See ACTIVITY RECORDS and EXIT STATUS.
 .TP
 .BI "wait " "job " "\fR[\fB\-\-timeout \fIseconds\fR]"
 Observe a job until it succeeds, fails, is cancelled, becomes blocked, waits for
@@ -965,6 +985,86 @@ and
 .BR cancelled .
 Detailed records include stage results and current execution diagnostics.
 Settled jobs may instead have only a small completion marker; see FILES.
+.SH ACTIVITY RECORDS
+Each line on standard output is a JSON object with
+.BR version " set to 1,"
+.BR type ,
+.BR refresh " (starting at 1), and"
+.BR observed_at " in Unix epoch milliseconds."
+Activity flushes each record as it is ready. Queue records can arrive in any
+order within a refresh.
+.TP
+.B shared_slot
+The shared scheduler's separately sampled
+.BR holder ,
+or null when no holder is recorded. A holder specifies
+.BR state_root ,
+.BR job ,
+and
+.BR current_boot .
+Reasons for shared-slot contention use this same sample throughout the refresh
+and use holders from the current boot.
+.TP
+.B queue_snapshot
+A single read-only journal snapshot with queue controls and
+.BR attention ,
+.BR running ,
+.BR waiting ,
+.BR recent_outcomes ,
+and
+.BR releases .
+An unbound config with no journal reports an empty queue.
+.TP
+.B queue_error
+An
+.B error
+for an individually unreadable queue, including a missing or mismatched bound
+runtime. Reads use a short SQLite busy timeout.
+.TP
+.B discovery_error
+An
+.B error
+with a
+.B source
+of config, catalog, or shared_scheduler and a
+.B path
+when available. A scheduler discovery error leaves the shared slot unknown
+for the refresh.
+.PP
+Queue records identify the queue with
+.B queue.common_git_dir
+and
+.BR queue.state_root .
+An unreadable scheduler registration can have a null Git common directory.
+Each queue timestamp is the start of its read and
+.B read_duration_ms
+is the time spent reading and projecting it.
+.PP
+Job summaries include job ID, queue sequence, durable phase, and the journal's
+update time in Unix epoch seconds. They can include stage and operation
+identities, source commits, an optional diagnostic path, and a structured wait
+reason. A diagnostic path can disappear after observation. The summaries omit
+workflow commands, parameters, environment, command context, and captured
+output.
+.B attention
+identifies actions by kind and the exact job ID to use with the affected queue's
+config.
+.PP
+Activity shows up to 128 recent terminal jobs and completion markers by
+descending queue sequence, using the same queue and job identities across
+cleanup. Retained failures can still appear in attention outside this window.
+Each shared release has one summary keyed by the leader's ID, including
+available failure and retry links. Members keep their own phases during
+settlement. Membership reconstructed from surviving receipts has
+.B membership_partial
+set to true. Older or pruned receipts can leave optional fields unavailable.
+The
+.B legacy_jobs
+queue flag and
+.B legacy_retry
+release flag identify pre-wake records read through reporting compatibility.
+Operations on those records can require their original Telete version.
+Activity adds no retention and changes no queue state.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -975,6 +1075,9 @@ For
 and
 .BR "submit \-\-follow" ,
 zero means the observed job succeeded.
+For one-shot
+.BR activity ,
+zero means discovery and all queue reads succeeded.
 .TP
 .B 1
 An operation failed, including a missing configuration selection, invalid
@@ -993,6 +1096,10 @@ the error object has
 set to false and an
 .B error
 string.
+One-shot
+.B activity
+exits 1 after reporting the available records if any discovery or queue read
+fails. Follow mode reports read errors in the stream and keeps observing.
 .TP
 .B 2
 Invalid command-line syntax, such as an unknown option or missing required
@@ -1051,6 +1158,12 @@ Temporary files and execution coordination locks managed by Telete.
 .TP
 .I "~/Library/Application Support/Telete/shared-queue"
 Private scheduler state in the macOS account's home directory.
+.TP
+.I "~/Library/Application Support/Telete/queue-catalog/queues.json"
+Private account catalog of bound repository queues. Queue mutations register
+their runtimes after binding, under a separate catalog lock. Registration
+errors are reported on standard error independently of the operation and a
+later mutation tries again.
 .PP
 The
 .I state
@@ -1065,6 +1178,7 @@ directory is also private with mode 0700; its binding and lock files use mode
 Symbolic links anywhere in the runtime path are rejected; select a physical
 path rather than a macOS path alias.
 .PP
+.BR activity ,
 .BR status ,
 .BR wait ,
 .BR gates ,

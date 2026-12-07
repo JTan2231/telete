@@ -335,6 +335,14 @@ pub(crate) struct ProjectConfig {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct QueueSelection {
+    pub repo: PathBuf,
+    pub state: PathBuf,
+    #[serde(default)]
+    pub queue: QueueMode,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectFile {
     repo: PathBuf,
@@ -385,25 +393,35 @@ pub(crate) fn normalized_absolute(path: &Path, directory: &Path) -> PathBuf {
     normalized
 }
 
-pub(crate) fn read(path: &Path) -> Result<ProjectConfig> {
+fn read_config_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<(PathBuf, T)> {
     ensure!(!path.as_os_str().is_empty(), "config path is empty");
     let path = normalized_absolute(path, &std::env::current_dir()?);
-    ensure!(
-        std::fs::metadata(&path)?.is_file(),
-        "config must be a regular JSON file"
-    );
-    let file: ProjectFile = serde_json::from_slice(
+    let file = serde_json::from_slice(
         &std::fs::read(&path).with_context(|| format!("read config {}", path.display()))?,
     )
     .with_context(|| format!("decode config {}", path.display()))?;
-    ensure!(
-        !file.repo.as_os_str().is_empty(),
-        "config repo path is empty"
-    );
-    ensure!(
-        !file.state.as_os_str().is_empty(),
-        "config state path is empty"
-    );
+    Ok((path, file))
+}
+
+fn select_paths(path: &Path, repo: &Path, state: &Path) -> Result<(PathBuf, PathBuf)> {
+    ensure!(!repo.as_os_str().is_empty(), "config repo path is empty");
+    ensure!(!state.as_os_str().is_empty(), "config state path is empty");
+    let directory = path.parent().context("config has no parent directory")?;
+    Ok((
+        normalized_absolute(repo, directory),
+        normalized_absolute(state, directory),
+    ))
+}
+
+pub(crate) fn read_queue_selection(path: &Path) -> Result<QueueSelection> {
+    let (path, mut selection) = read_config_file::<QueueSelection>(path)?;
+    (selection.repo, selection.state) = select_paths(&path, &selection.repo, &selection.state)?;
+    Ok(selection)
+}
+
+pub(crate) fn read(path: &Path) -> Result<ProjectConfig> {
+    let (path, file) = read_config_file::<ProjectFile>(path)?;
+    let (repo, state) = select_paths(&path, &file.repo, &file.state)?;
     // Only a newly selected project gets the default. A retained workflow with
     // no integration field predates branch publication and keeps its semantics.
     let integration = file
@@ -430,10 +448,9 @@ pub(crate) fn read(path: &Path) -> Result<ProjectConfig> {
         parameters: file.parameters,
     };
     workflow.validate()?;
-    let directory = path.parent().context("config has no parent directory")?;
     Ok(ProjectConfig {
-        repo: normalized_absolute(&file.repo, directory),
-        state: normalized_absolute(&file.state, directory),
+        repo,
+        state,
         queue: file.queue,
         workflow,
     })

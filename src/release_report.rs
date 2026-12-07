@@ -14,24 +14,29 @@ fn failed_run(job: &Job) -> Option<&crate::workflow::StageRun> {
         .filter(|run| run.stage == stopped_stage(job) && !run.result.success())
 }
 
+pub(crate) fn live_release_failure<'a>(leader: &'a Job, jobs: &'a [Job]) -> Option<&'a Job> {
+    if leader.phase != Phase::Failed {
+        return None;
+    }
+    // A release stopped during grouping can inherit a member's failure.
+    if leader.stopped_phase == Some(Phase::WaitingRelease)
+        && leader.last_error.is_none()
+        && let Some(batch) = &leader.batch
+        && let Some(cause) = jobs.iter().find(|job| {
+            job.id != leader.id
+                && batch.members.contains(&job.id)
+                && job.phase == Phase::Failed
+                && job.stopped_phase != Some(Phase::WaitingRelease)
+        })
+    {
+        return Some(cause);
+    }
+    Some(leader)
+}
+
 pub(super) fn live_report(leader: &Job, jobs: &[Job]) -> Result<ReleaseReport> {
     let batch = leader.batch.as_ref().context("release has no membership")?;
-    let failure = (leader.phase == Phase::Failed).then(|| {
-        // If the leader failed while waiting for its members, report the
-        // member's original failure rather than the propagated release result.
-        let cause =
-            if leader.stopped_phase == Some(Phase::WaitingRelease) && leader.last_error.is_none() {
-                jobs.iter()
-                    .find(|job| {
-                        job.id != leader.id
-                            && batch.members.contains(&job.id)
-                            && job.phase == Phase::Failed
-                            && job.stopped_phase != Some(Phase::WaitingRelease)
-                    })
-                    .unwrap_or(leader)
-            } else {
-                leader
-            };
+    let failure = live_release_failure(leader, jobs).map(|cause| {
         let reason = cause
             .last_error
             .clone()
@@ -121,20 +126,15 @@ fn blocker(
             }
             Ok(("wait", scheduling_blocker(paths, store, jobs, leader)?))
         }
-        Phase::WaitingMerge if !leader.merge_requested => {
+        Phase::WaitingMerge if super::integration_manager::waiting_for_manual_merge(leader) => {
             Ok(("merge", job_blocker("manual_merge", leader)))
         }
         Phase::WaitingMerge => Ok(("wait", scheduling_blocker(paths, store, jobs, leader)?)),
         Phase::Blocked => Ok(("recover", job_blocker("unresolved", leader))),
-        _ if leader.automatic_repair_pending()
-            && !leader.cancel_requested
-            && wake::has_running_hooks(paths, jobs) =>
-        {
-            Ok((
-                "wait",
-                json!({"kind":"wake","reason":wake::REPAIR_WAIT_REASON}),
-            ))
-        }
+        _ if wake::repair_waiting(paths, jobs, leader) => Ok((
+            "wait",
+            json!({"kind":"wake","reason":wake::REPAIR_WAIT_REASON}),
+        )),
         _ => Ok(("wait", Value::Null)),
     }
 }

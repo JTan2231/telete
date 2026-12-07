@@ -9,7 +9,7 @@ use crate::store::{RecheckSource, ReleaseBatch, ReleaseRetry, RetryMember, Store
 use anyhow::Context;
 use serde_json::Value;
 
-pub(super) fn awaiting_retry_recipe(store: &Store, jobs: &[Job], leader: &Job) -> Result<bool> {
+pub(crate) fn awaiting_retry_recipe(store: &Store, jobs: &[Job], leader: &Job) -> Result<bool> {
     let Some(batch) = &leader.batch else {
         return Ok(false);
     };

@@ -7,10 +7,10 @@ fn global_repositories_share_a_slot_while_an_independent_repository_runs() -> Te
     let mut first = Project::new()?;
     let mut second = Project::new()?;
     let mut independent = Project::new()?;
-    independent.shared_queue = Some(scheduler.clone());
+    independent.shared_queue = scheduler.clone();
 
     for project in [&mut first, &mut second] {
-        project.shared_queue = Some(scheduler.clone());
+        project.shared_queue = scheduler.clone();
         gated_workflow(project)?;
         let path = project.root.join("telete.json");
         let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
@@ -46,6 +46,26 @@ fn global_repositories_share_a_slot_while_an_independent_repository_runs() -> Te
     assert_eq!(waiting["queue"][0]["id"], second_id);
     assert!(!first.root.join("finished").exists());
     assert!(!second.root.join("started").exists());
+
+    // An older active queue can be discovered from the scheduler alone.
+    fs::remove_file(scheduler.join("catalog/queues.json"))?;
+    let report = activity::records(&checked(second.command(&["activity", "--all"]))?)?;
+    assert_eq!(report.len(), 3);
+    assert_eq!(
+        report[0]["holder"],
+        json!({"job": first_id, "state_root": first.state, "current_boot": true})
+    );
+    let running = activity::queue(&report, "queue_snapshot", &first.state)?;
+    assert_eq!(running["running"][0]["id"], first_id);
+    assert_eq!(running["running"][0]["phase"], "checking");
+    assert_eq!(running["running"][0]["operation"]["id"], "workflow-check-0");
+    assert_eq!(running["running"][0]["operation"]["commit"], first.commit);
+    let waiting = activity::queue(&report, "queue_snapshot", &second.state)?;
+    assert_eq!(waiting["waiting"][0]["id"], second_id);
+    assert_eq!(
+        waiting["waiting"][0]["reason"],
+        json!({"kind": "shared_slot", "job_id": first_id, "state_root": first.state})
+    );
 
     fs::write(first.root.join("release"), "")?;
     checked(first.command(&["wait", first_id]))?;

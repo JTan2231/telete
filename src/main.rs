@@ -1,3 +1,5 @@
+mod activity;
+mod activity_snapshot;
 mod broker;
 mod git;
 mod invocation;
@@ -16,7 +18,7 @@ mod wake;
 mod workflow;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -30,6 +32,7 @@ struct Cli {
     /// Project JSON configuration. Relative paths are allowed.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Write compact JSON.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -52,6 +55,19 @@ enum Command {
     },
     Status {
         job: Option<String>,
+    },
+    /// Report queue activity as newline-delimited JSON.
+    #[command(override_usage = "telete --config <FILE> activity --json [OPTIONS]")]
+    Activity {
+        /// Include known queues for this account.
+        #[arg(long)]
+        all: bool,
+        /// Also select a queue from this config. Repeat to include more queues.
+        #[arg(long, requires = "all", value_name = "FILE")]
+        include_config: Vec<PathBuf>,
+        /// Refresh continuously until interrupted.
+        #[arg(long)]
+        follow: bool,
     },
     /// Observe an existing job; Ctrl-C stops observation without cancelling work.
     Wait {
@@ -123,20 +139,17 @@ enum Maintenance {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
-    let machine = cli.json;
-    let result = async {
-        git::configure()?;
-        execute(cli).await
+    if matches!(cli.command, Command::Activity { .. }) && !cli.json {
+        Cli::command()
+            .error(
+                ErrorKind::MissingRequiredArgument,
+                "activity requires --json",
+            )
+            .exit();
     }
-    .await;
-    match result {
-        Ok((value, code)) => {
-            if let Err(error) = print_result(&value, machine) {
-                eprintln!("telete: {error:#}");
-                std::process::exit(1);
-            }
-            std::process::exit(code);
-        }
+    let machine = cli.json;
+    match run(cli).await {
+        Ok(code) => std::process::exit(code),
         Err(error) => {
             if machine {
                 eprintln!(
@@ -149,6 +162,26 @@ async fn main() {
             std::process::exit(1);
         }
     }
+}
+
+async fn run(cli: Cli) -> Result<i32> {
+    git::configure()?;
+    if let Command::Activity {
+        all,
+        include_config,
+        follow,
+    } = cli.command
+    {
+        let config = cli.config.context("--config is required")?;
+        return activity::run(config, include_config, all, follow).await;
+    }
+    let machine = cli.json;
+    let (value, code) = execute(cli).await?;
+    if let Err(error) = print_result(&value, machine) {
+        eprintln!("telete: {error:#}");
+        return Ok(1);
+    }
+    Ok(code)
 }
 
 fn print_result(value: &serde_json::Value, machine: bool) -> Result<()> {
@@ -247,6 +280,7 @@ async fn execute(cli: Cli) -> Result<(serde_json::Value, i32)> {
         Command::InternalExecute { .. }
         | Command::InternalSupervise { .. }
         | Command::InternalWorker { .. }
+        | Command::Activity { .. }
         | Command::Worktree { .. } => unreachable!("handled before queue selection"),
     };
     // Even an unsuccessful mutation may have left admitted or cleanup work.

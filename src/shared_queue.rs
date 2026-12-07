@@ -28,6 +28,19 @@ pub(crate) struct Holder {
     boot: String,
 }
 
+#[derive(Default)]
+pub(crate) struct Observation {
+    pub(crate) repositories: BTreeSet<PathBuf>,
+    pub(crate) holder: Option<Holder>,
+    pub(crate) current_boot: bool,
+}
+
+impl Observation {
+    pub(crate) fn current_holder(&self) -> Option<&Holder> {
+        self.holder.as_ref().filter(|_| self.current_boot)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct State {
@@ -50,13 +63,10 @@ pub(crate) struct Slot {
 impl Queue {
     pub(crate) fn open(create: bool) -> Result<Option<Self>> {
         #[cfg(feature = "scenario-tests")]
-        if let Some(root) = std::env::var_os("TELETE_TEST_SHARED_QUEUE") {
-            return Self::at(PathBuf::from(root), create);
+        if let Some(root) = scenario_root() {
+            return Self::at(root, create);
         }
-        Self::at(
-            account_home()?.join("Library/Application Support/Telete/shared-queue"),
-            create,
-        )
+        Self::at(account_directory()?.join("shared-queue"), create)
     }
 
     pub(crate) fn at(root: PathBuf, create: bool) -> Result<Option<Self>> {
@@ -239,6 +249,40 @@ impl Queue {
             _execution: execution,
         }))
     }
+}
+
+/// Read one atomic scheduler record without opening either scheduler lock.
+pub(crate) fn observe() -> Result<Observation> {
+    let Some(queue) = Queue::open(false)? else {
+        return Ok(Observation::default());
+    };
+    let state = queue.state()?;
+    let current_boot = match &state.holder {
+        Some(holder) => holder.boot == process::boot_id()?,
+        None => false,
+    };
+    Ok(Observation {
+        repositories: state.repositories,
+        holder: state.holder,
+        current_boot,
+    })
+}
+
+pub(crate) fn catalog_directory() -> Result<PathBuf> {
+    #[cfg(feature = "scenario-tests")]
+    if let Some(root) = scenario_root() {
+        return Ok(root.join("catalog"));
+    }
+    Ok(account_directory()?.join("queue-catalog"))
+}
+
+#[cfg(feature = "scenario-tests")]
+fn scenario_root() -> Option<PathBuf> {
+    std::env::var_os("TELETE_TEST_SHARED_QUEUE").map(PathBuf::from)
+}
+
+fn account_directory() -> Result<PathBuf> {
+    Ok(account_home()?.join("Library/Application Support/Telete"))
 }
 
 impl Slot {

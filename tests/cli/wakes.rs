@@ -6,8 +6,8 @@ use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 
 use super::{
-    Project, TestResult, checked, checked_json, commit_file, configured_command, job_id,
-    test_support, wait_for_file, wait_for_worker_ownership, wait_for_worker_pid,
+    Project, TestResult, checked, checked_json, commit_file, job_id, test_support, wait_for_file,
+    wait_for_worker_ownership, wait_for_worker_pid,
 };
 
 fn configure(project: &Project, workflow: &Value) -> TestResult {
@@ -244,11 +244,8 @@ fn running_repair_skips_wakes_from_a_linked_worktree_config() -> TestResult {
     let receipt = checked(project.command(&["submit"]))?;
     let repairing = job_id(&receipt)?;
     wait_for_file(&repair_started)?;
-    let watcher_receipt = checked(configured_command(
-        &project.root,
-        &watcher_config,
-        &["submit"],
-    ))?;
+    let watcher_receipt =
+        checked(project.configured_command(&project.root, &watcher_config, &["submit"]))?;
     let watcher = job_id(&watcher_receipt)?;
     std::thread::sleep(Duration::from_millis(2350));
     let status = checked_json(project.command(&["status", watcher]))?;
@@ -319,11 +316,8 @@ fn combined_repair_waits_for_frozen_followers_with_in_flight_wakes() -> TestResu
     let leader_receipt = checked(project.command(&["submit"]))?;
     let leader = job_id(&leader_receipt)?;
     wait_for_file(&opening)?;
-    let member_receipt = checked(configured_command(
-        &project.root,
-        &member_config,
-        &["submit"],
-    ))?;
+    let member_receipt =
+        checked(project.configured_command(&project.root, &member_config, &["submit"]))?;
     let member = job_id(&member_receipt)?;
     wait_for_wakes(&leader_log, 1, |wake| wake["phase"] == "checking")?;
     wait_for_wakes(&member_log, 1, |wake| wake["phase"] == "queued")?;
@@ -396,11 +390,7 @@ fn frozen_batch_wakes_only_its_leader_with_all_submission_sources() -> TestResul
     config["repo"] = json!(member_path);
     config["wake"] = wake_command(&member_log, 0)?;
     fs::write(&member_config, serde_json::to_vec(&config)?)?;
-    let receipt = checked(configured_command(
-        &project.root,
-        &member_config,
-        &["submit"],
-    ))?;
+    let receipt = checked(project.configured_command(&project.root, &member_config, &["submit"]))?;
     let member = job_id(&receipt)?;
 
     std::thread::sleep(Duration::from_millis(1350));

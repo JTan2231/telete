@@ -5,6 +5,10 @@ use crate::paths::Paths;
 use crate::workflow::IntegrationMode;
 use serde_json::Value;
 
+pub(super) fn waiting_for_manual_merge(job: &Job) -> bool {
+    job.phase == Phase::WaitingMerge && !job.merge_requested
+}
+
 pub(crate) fn request_merge(paths: &Paths, id: &str) -> Result<Value> {
     let _admission = store::lock(&paths.root.join("admission.lock"), true)?;
     let (store, _) = super::configured(paths)?;
@@ -26,7 +30,7 @@ pub(crate) fn request_merge(paths: &Paths, id: &str) -> Result<Value> {
             "release {} is cancelling",
             leader.id
         );
-        if !leader.merge_requested {
+        if waiting_for_manual_merge(&leader) {
             leader.merge_requested = true;
             if super::queue_mode(&store)? == QueueMode::Global {
                 let queue = Queue::open(false)?.context("shared queue state is missing")?;

@@ -97,6 +97,21 @@ fn concurrent_retries_from_both_members_deploy_one_frozen_release() -> TestResul
     assert_eq!(failed["release"]["members"], json!([first, second]));
     wait_for_worker_ownership(&project.state, false)?;
     assert!(!project.root.join("deployments").exists());
+    #[cfg(feature = "scenario-tests")]
+    {
+        let before = activity::records(&checked(project.command(&["activity"]))?)?;
+        let before = activity::queue(&before, "queue_snapshot", &project.state)?;
+        assert_eq!(
+            before["attention"],
+            json!([{"kind":"retry","job_id":first}])
+        );
+        assert_eq!(before["releases"][0]["membership_partial"], false);
+        assert_eq!(before["releases"][0]["failure"]["stage"], "release_check");
+        assert_eq!(
+            before["releases"][0]["members"],
+            json!([{"id":first,"phase":"failed"},{"id":second,"phase":"failed"}])
+        );
+    }
 
     fs::write(ready, "")?;
     let left = spawn(project.command(&["retry", &first]))?;
@@ -127,6 +142,28 @@ fn concurrent_retries_from_both_members_deploy_one_frozen_release() -> TestResul
         fs::read_to_string(project.root.join("deployments"))?,
         format!("{released}\n")
     );
+    wait_for_worker_ownership(&project.state, false)?;
+    #[cfg(feature = "scenario-tests")]
+    {
+        let after = activity::records(&checked(project.command(&["activity"]))?)?;
+        let after = activity::queue(&after, "queue_snapshot", &project.state)?;
+        let summaries = after["releases"]
+            .as_array()
+            .ok_or("missing activity releases")?;
+        assert_eq!(summaries.len(), 2);
+        let original = summaries
+            .iter()
+            .find(|release| release["id"] == first)
+            .ok_or("missing original release")?;
+        assert_eq!(original["retry_id"], receipt["id"]);
+        let retried = summaries
+            .iter()
+            .find(|release| release["id"] == receipt["id"])
+            .ok_or("missing retried release")?;
+        assert_eq!(retried["phase"], "succeeded");
+        assert_eq!(retried["retry_of"], first);
+        assert_eq!(retried["membership_partial"], true);
+    }
     Ok(())
 }
 

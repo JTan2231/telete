@@ -11,7 +11,11 @@ Invocation, process, and broker modules resolve commands, supervise execution,
 and correlate results. Path helpers manage private local storage. The workflow
 module validates project JSON configuration and resolves its repository and
 initial runtime paths. The repository queue module resolves the shared runtime
-binding in Git's common directory. By default, repository workers share one
+binding in Git's common directory and registers it in the account's private
+queue catalog. The activity module discovers queues and streams observations.
+The activity snapshot projects a read-only journal transaction using the
+manager's scheduling, release, and wake checks. The scheduler record is sampled
+once per refresh. By default, repository workers share one
 execution slot for the macOS account. Each repository has its own private
 supervisor and worker. Development worktree creation adds a linked checkout
 without opening or changing runtime state.

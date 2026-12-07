@@ -47,7 +47,7 @@ command records, output files, and Telete's temporary files. Ignore it in Git
 when it is inside the project. State must be user-owned and private. It is
 operational data, not project configuration or a permanent job archive.
 
-`status`, `wait`, `gates`, and `maintenance status` do not initialize missing
+`activity`, `status`, `wait`, `gates`, and `maintenance status` do not initialize missing
 runtime state. Without a shared queue binding, a missing runtime directory has
 no queued work. If a binding exists but its runtime directory or queue database
 is missing, operations fail and require restoration of the operational state.
@@ -133,6 +133,97 @@ and runtime directory while work is queued, active, or unresolved.
 If the binding survives but its runtime directory or queue database is missing,
 restore that operational state before continuing. Telete refuses to create an
 empty replacement queue behind an existing binding.
+
+## Report queue activity
+
+```sh
+telete --config telete.json activity --json
+telete --config telete.json activity --json --all --include-config ../older/telete.json
+telete --config telete.json activity --json --all --follow
+```
+
+`activity --json` observes the selected repository queue once. `--all` also
+observes queues known to your macOS account through the private queue catalog
+and the shared scheduler's current registrations. Repeat `--include-config
+FILE` with `--all` to seed more queues. Config selection reads `repo`, `state`,
+and `queue`. Relative paths follow the normal config rules. Linked worktrees and
+alternate configs use the same Git common directory and its bound runtime.
+An unbound config with no journal reports an empty queue. Missing or mismatched
+bound runtimes produce read errors.
+
+Queue mutations register bound runtimes in
+`~/Library/Application Support/Telete/queue-catalog/queues.json`. Registration
+errors are reported on standard error independently of the mutation. A later
+mutation tries registration again. An older idle queue can be absent from the
+catalog and scheduler. Supply its config to observe it now, or make a later
+queue mutation to register it. Observation itself leaves the runtime, binding,
+catalog, and workers alone.
+
+Each refresh emits compact, newline-delimited JSON on standard output. Every
+record has `version: 1`, a `type`, a `refresh` number starting at 1 for the
+invocation, and `observed_at` in Unix epoch milliseconds. The stream has four
+record types.
+
+| `type` | Contents |
+| --- | --- |
+| `shared_slot` | The recorded `holder`, sampled once for the refresh. It is `null` when no holder is recorded. A holder gives `state_root`, `job`, and `current_boot`. A record from a previous boot is visible with `current_boot: false`. |
+| `queue_snapshot` | Queue identity, `queue_mode`, `paused`, `maintenance_owners`, `attention`, `running`, `waiting`, `recent_outcomes`, and `releases`. |
+| `queue_error` | Queue identity and an `error` message when an individual queue cannot be read. |
+| `discovery_error` | A `source` of `config`, `catalog`, or `shared_scheduler`, the source `path` when available, and an `error` message. A scheduler read error leaves the shared slot unknown for that refresh. |
+
+Queue records identify the queue with `queue.common_git_dir` and
+`queue.state_root`. The Git common directory can be `null` if a scheduler
+registration's journal cannot identify it. Each queue timestamp is the start of
+that queue's read. `read_duration_ms` is the elapsed time spent reading and
+projecting the queue. Each snapshot uses one read-only journal transaction with
+a short busy timeout. The scheduler has its own observation time. Queues may
+change between observations. Telete flushes records as reads finish, so queue
+records can arrive in any order within a refresh.
+
+`running` and `waiting` describe unfinished jobs. A summary identifies the job
+with `id`, `sequence`, `updated` in Unix epoch seconds, and its durable `phase`.
+It can also carry a `stage`, correlated `operation`, retained source identities,
+and a `diagnostic_path`. An `operation` gives its `id`, source `commit`, and
+`started` time in Unix epoch seconds. Source fields include `commit` for the
+submitted source and any retained `resulting_commit`, `analyzed_commit`,
+`repaired_commit`, `release_commit`, `integration_base`, `merged_commit`, and
+`deployed_commit`. Diagnostic files can disappear after the refresh.
+Summaries omit commands, parameters, environment, command context, and captured
+output.
+
+Waiting jobs give a `reason` object. `ready` means no blocker was observed for
+the next local claim. `paused`, `maintenance`, `active_wakes`, and
+`cancellation_pending` describe conditions in the selected queue.
+`queue_order`, `release_member`, `earlier_release`, and `release_settlement`
+include the relevant `job_id` and `phase`. `shared_slot` gives the holder's
+`state_root` and `job_id`. `unresolved_command`, `manual_repair`, and
+`manual_integration` give the affected `job_id`.
+
+`attention` lists action objects with a `kind` and the exact `job_id` to use with
+the affected queue's config. Action kinds are `recover`, `repair`, `merge`,
+`retry`, and `inspect_failure`. A release can also point to a retained attempt
+with an `observe_retry` action.
+
+`recent_outcomes` contains up to 128 retained terminal jobs and completion
+markers, newest queue sequence first. A job keeps the same queue and job IDs
+when cleanup leaves only a marker. Retained failures can appear in `attention`
+even when their outcomes fall outside that window. `releases` gives one summary
+per retained shared release. The release `id` is its leader's job ID. Member
+entries give `id` and their own `phase` when retained, including during
+settlement. The summary can include `phase`, `candidate_commit`, a `failure`
+with its `job` and `stage`, and `retry_of` or `retry_id` links.
+`membership_partial` is true when only surviving receipts identify the
+membership. Older receipts and pruned records can leave optional fields
+unavailable. `legacy_jobs` on a queue and `legacy_retry` on a release identify
+pre-wake records read through reporting compatibility. Use the original
+Telete version for operations that need to act on those records. Activity adds
+no retention.
+
+One-shot activity exits 0 when all reads succeed, including when work is waiting
+or failed. It exits 1 if discovery or any queue read fails, after reporting the
+available records. `--follow` repeats discovery and observation one second after
+each refresh completes. Read errors remain in their refresh and a later refresh
+can succeed. Ctrl-C exits 130 and leaves queued work and workers alone.
 
 ## Select source and commands
 

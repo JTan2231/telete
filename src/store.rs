@@ -1,5 +1,6 @@
 //! Private durable queue records.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -14,7 +15,7 @@ use crate::model::{CommitId, JobId};
 use crate::workflow::{StageRun, Workflow};
 
 const SCHEMA: u32 = 3;
-const COMPLETION_LIMIT: usize = 128;
+pub(crate) const COMPLETION_LIMIT: usize = 128;
 const APPLICATION: u32 = 0x5445_4c45;
 const STALE_RETRIES: &str = "SELECT substr(retry.key,7) AS release FROM control AS retry
      WHERE retry.key LIKE 'retry:%'
@@ -659,6 +660,136 @@ pub(crate) struct Store {
     db: Connection,
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActivitySource {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resulting_commit: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analyzed_commit: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repaired_commit: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_commit: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_commit: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integration_base: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployed_commit: Option<CommitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<JobId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<JobId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<String>,
+    #[serde(rename = "merge_cleanup", skip_serializing)]
+    _merge_cleanup: Option<Vec<String>>,
+}
+
+impl ActivitySource {
+    pub(crate) fn for_job(job: &Job) -> Result<Self> {
+        Ok(Self {
+            commit: Some(job.commit.clone()),
+            resulting_commit: job.resulting_commit.clone(),
+            analyzed_commit: job.analyzed_commit.clone(),
+            repaired_commit: job.accepted_repair().cloned(),
+            release_commit: job.release_commit.clone(),
+            merged_commit: job.merged_commit.clone(),
+            integration_base: job.integration_base.clone(),
+            deployed_commit: job
+                .runs
+                .iter()
+                .rev()
+                .find(|run| run.stage == "deploy" && run.result.success())
+                .map(|run| run.commit.clone()),
+            release_id: job.release_id.clone(),
+            retry_of: job.retry_of.clone(),
+            result_ref: job
+                .resulting_commit
+                .as_ref()
+                .map(|_| crate::git::result_ref(&job.id.0))
+                .transpose()?,
+            _merge_cleanup: None,
+        })
+    }
+}
+
+pub(crate) struct ActivityCompletion {
+    pub id: JobId,
+    pub phase: Phase,
+    pub sequence: u64,
+    pub updated: u64,
+    pub source: ActivitySource,
+}
+
+pub(crate) struct ActivityRetry {
+    pub members: Vec<JobId>,
+    pub attempt: Option<JobId>,
+    pub legacy: bool,
+}
+
+fn discard_legacy_notify(workflow: &mut serde_json::Value) -> serde_json::Result<bool> {
+    if let Some(fields) = workflow.as_object_mut()
+        && let Some(notify) = fields.remove("notify")
+    {
+        serde_json::from_value::<Option<crate::workflow::WorkflowCommand>>(notify)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn activity_job(text: &str) -> serde_json::Result<(Job, bool)> {
+    serde_json::from_str(text)
+        .map(|job| (job, false))
+        .or_else(|original| {
+            let mut record: serde_json::Value = serde_json::from_str(text)?;
+            let Some(fields) = record.as_object_mut() else {
+                return Err(original);
+            };
+            let notification = fields.remove("notification");
+            let notify = fields
+                .get_mut("workflow")
+                .map(discard_legacy_notify)
+                .transpose()?;
+            if notification.is_none() && notify != Some(true) {
+                return Err(original);
+            }
+            if let Some(event) = notification {
+                // The retired event has no corresponding wake or workflow operation.
+                serde_json::from_value::<Option<serde_json::Map<String, serde_json::Value>>>(
+                    event,
+                )?;
+            }
+            serde_json::from_value(record).map(|job| (job, true))
+        })
+}
+
+fn activity_retry(text: &str) -> serde_json::Result<(ReleaseRetry, bool)> {
+    serde_json::from_str(text)
+        .map(|recipe| (recipe, false))
+        .or_else(|original| {
+            let mut record: serde_json::Value = serde_json::from_str(text)?;
+            let mut legacy = false;
+            if let Some(members) = record
+                .get_mut("members")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for member in members {
+                    if let Some(workflow) = member.get_mut("workflow") {
+                        legacy |= discard_legacy_notify(workflow)?;
+                    }
+                }
+            }
+            if !legacy {
+                return Err(original);
+            }
+            serde_json::from_value(record).map(|recipe| (recipe, true))
+        })
+}
+
 fn row_u64(row: &rusqlite::Row<'_>, name: &str) -> rusqlite::Result<u64> {
     let value: i64 = row.get(name)?;
     u64::try_from(value).map_err(|error| {
@@ -673,6 +804,22 @@ fn row_u64(row: &rusqlite::Row<'_>, name: &str) -> rusqlite::Result<u64> {
 /// Inspect retained state before initializing directories. Reading must not
 /// apply writable `SQLite` pragmas or create journal sidecars.
 pub(crate) fn probe_config(root: &Path) -> Result<Option<Config>> {
+    let Some(path) = queue_database(root)? else {
+        return Ok(None);
+    };
+    let db = open_database(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+        Duration::from_secs(30),
+    )?;
+    Ok(Some(validate_schema(&db)?))
+}
+
+pub(crate) fn queue_database_exists(root: &Path) -> Result<bool> {
+    Ok(queue_database(root)?.is_some())
+}
+
+fn queue_database(root: &Path) -> Result<Option<PathBuf>> {
     if !crate::paths::private_directory_exists(root)? {
         return Ok(None);
     }
@@ -689,14 +836,16 @@ pub(crate) fn probe_config(root: &Path) -> Result<Option<Config>> {
             && metadata.mode() & 0o777 == 0o600,
         "queue database must be a private user-owned regular file"
     );
+    Ok(Some(path))
+}
+
+fn open_database(path: &Path, access: OpenFlags, timeout: Duration) -> Result<Connection> {
     let db = Connection::open_with_flags(
-        &path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        path,
+        access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    db.busy_timeout(Duration::from_secs(30))?;
-    Ok(Some(validate_schema(&db)?))
+    db.busy_timeout(timeout)?;
+    Ok(db)
 }
 
 fn validate_schema(db: &Connection) -> Result<Config> {
@@ -797,25 +946,25 @@ impl Store {
         Ok(Self { db })
     }
 
-    fn connect(root: &Path, access: OpenFlags, timeout: Duration) -> Result<Connection> {
-        ensure!(
-            crate::paths::private_directory_exists(root)?,
-            "no Telete queue exists"
-        );
-        let path = root.join("queue.sqlite3");
-        let metadata = fs::symlink_metadata(&path).context("no Telete queue exists")?;
-        ensure!(
-            metadata.is_file()
-                && !metadata.file_type().is_symlink()
-                && metadata.uid() == rustix::process::getuid().as_raw()
-                && metadata.permissions().mode() & 0o777 == 0o600,
-            "queue database must be a private user-owned regular file"
-        );
-        let db = Connection::open_with_flags(
+    pub(crate) fn open_for_activity(root: &Path) -> Result<Option<Self>> {
+        let Some(path) = queue_database(root)? else {
+            return Ok(None);
+        };
+        let db = open_database(
             &path,
-            access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            Duration::from_millis(100),
         )?;
-        db.busy_timeout(timeout)?;
+        Ok(Some(Self { db }))
+    }
+
+    pub(crate) fn validated_config(&self) -> Result<Config> {
+        validate_schema(&self.db)
+    }
+
+    fn connect(root: &Path, access: OpenFlags, timeout: Duration) -> Result<Connection> {
+        let path = queue_database(root)?.context("no Telete queue exists")?;
+        let db = open_database(&path, access, timeout)?;
         validate_schema(&db)?;
         Ok(db)
     }
@@ -863,6 +1012,37 @@ impl Store {
 
     pub(crate) fn retry_recipe(&self, release: &JobId) -> Result<Option<ReleaseRetry>> {
         self.get(&format!("retry:{release}"))
+    }
+
+    pub(crate) fn activity_retry(&self, release: &JobId) -> Result<Option<ActivityRetry>> {
+        let Some(text) = self
+            .db
+            .query_row(
+                "SELECT value FROM control WHERE key=?",
+                [format!("retry:{release}")],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let (recipe, legacy) = activity_retry(&text)
+            .map_err(|_| anyhow::anyhow!("unsupported retained Telete retry data for {release}"))?;
+        let unique: BTreeSet<_> = recipe.members.iter().map(|member| &member.id).collect();
+        ensure!(
+            unique.len() == recipe.members.len()
+                && recipe.attempt.as_ref().is_none_or(|ids| {
+                    ids.len() == unique.len()
+                        && ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
+                }),
+            "invalid retained Telete retry membership for {release}"
+        );
+        let index = recipe.leader_index(release)?;
+        Ok(Some(ActivityRetry {
+            members: recipe.members.into_iter().map(|member| member.id).collect(),
+            attempt: recipe.attempt.map(|mut ids| ids.swap_remove(index)),
+            legacy,
+        }))
     }
 
     pub(crate) fn save_retry(&self, release: &JobId, retry: &ReleaseRetry) -> Result<()> {
@@ -929,9 +1109,12 @@ impl Store {
         Ok(self.get::<bool>("paused")?.unwrap_or(true))
     }
 
-    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    fn decode_job(
+        row: &rusqlite::Row<'_>,
+        parse: impl FnOnce(&str) -> serde_json::Result<Job>,
+    ) -> rusqlite::Result<Job> {
         let text: String = row.get("data")?;
-        let mut job: Job = serde_json::from_str(&text).map_err(|error| {
+        let mut job: Job = parse(&text).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 0,
                 rusqlite::types::Type::Text,
@@ -949,6 +1132,10 @@ impl Store {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(job)
+    }
+
+    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+        Self::decode_job(row, |text| serde_json::from_str(text))
     }
 
     pub(crate) fn job(&self, id: &str) -> Result<Job> {
@@ -991,6 +1178,28 @@ impl Store {
             .prepare("SELECT * FROM jobs ORDER BY sequence")?
             .query_map([], Self::decode)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn activity_jobs(&self) -> Result<(Vec<Job>, bool)> {
+        let mut statement = self.db.prepare("SELECT * FROM jobs ORDER BY sequence")?;
+        let mut legacy = false;
+        let rows = statement.query_map([], |row| {
+            Self::decode_job(row, |text| {
+                let (job, old) = activity_job(text)?;
+                legacy |= old;
+                Ok(job)
+            })
+        })?;
+        let jobs = rows
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|error| match error {
+                rusqlite::Error::FromSqlConversionFailure(_, _, _)
+                | rusqlite::Error::InvalidQuery => {
+                    anyhow::anyhow!("unsupported or mismatched retained Telete job data")
+                }
+                error => error.into(),
+            })?;
+        Ok((jobs, legacy))
     }
 
     pub(crate) fn has_wake_jobs(&self) -> Result<bool> {
@@ -1077,6 +1286,43 @@ impl Store {
             self.completion_source(value)?;
         }
         Ok(values)
+    }
+
+    pub(crate) fn activity_completions(&self) -> Result<Vec<ActivityCompletion>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id,phase,sequence,updated FROM completions ORDER BY sequence DESC")?;
+        let mut rows = statement.query([])?;
+        let mut completions = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id = JobId::new(row.get::<_, String>("id")?)?;
+            let phase: Phase =
+                serde::Deserialize::deserialize(serde_json::Value::String(row.get("phase")?))
+                    .map_err(|_| {
+                        anyhow::anyhow!("unsupported retained Telete completion phase for {id}")
+                    })?;
+            ensure!(phase.terminal(), "nonterminal Telete completion for {id}");
+            let source: ActivitySource = self
+                .get(&format!("result:{id}"))
+                .map_err(|_| {
+                    anyhow::anyhow!("unsupported retained Telete completion data for {id}")
+                })?
+                .unwrap_or_default();
+            if let Some(reference) = &source.result_ref {
+                ensure!(
+                    *reference == crate::git::result_ref(&id.0)?,
+                    "mismatched retained Telete result reference for {id}"
+                );
+            }
+            completions.push(ActivityCompletion {
+                id,
+                phase,
+                sequence: row_u64(row, "sequence")?,
+                updated: row_u64(row, "updated")?,
+                source,
+            });
+        }
+        Ok(completions)
     }
 
     fn completion_source(&self, value: &mut serde_json::Value) -> Result<()> {
@@ -1378,6 +1624,71 @@ mod tests {
     }
 
     #[test]
+    fn activity_reads_pre_wake_schema_three_records_without_updating_them() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().join("state");
+        let config = fixture_config(&root);
+        let store = Store::create(&root, &config)?;
+        let job = store.insert(&fixture_job(0)?)?;
+        let mut data = serde_json::to_value(&job)?;
+        data["notification"] = serde_json::json!({
+            "id": "notice", "kind": "release_failed", "job": job.id,
+            "stage": "check", "reason": "private notification evidence", "commit": job.commit,
+        });
+        data["workflow"]["notify"] = serde_json::json!({"program": "/bin/true"});
+        let legacy_job = serde_json::to_string(&data)?;
+        let retry_id = JobId::new("attempt-leader")?;
+        let retry_key = format!("retry:{}", job.id);
+        let legacy_recipe = serde_json::json!({
+            "base": job.commit,
+            "members": [{
+                "id": job.id, "commit": job.commit, "workflow": data["workflow"],
+            }],
+            "attempt": [retry_id],
+        });
+        store.db.execute(
+            "UPDATE jobs SET data=? WHERE id=?",
+            params![legacy_job, job.id.0],
+        )?;
+        store.set(&retry_key, &legacy_recipe)?;
+
+        let observer = Store::open_for_activity(&root)?.context("activity journal")?;
+        observer.snapshot(|| {
+            assert_eq!(observer.validated_config()?, config);
+            let (jobs, legacy) = observer.activity_jobs()?;
+            assert!(legacy);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, job.id);
+            assert!(jobs[0].workflow.wake.is_none());
+            let retry = observer
+                .activity_retry(&job.id)?
+                .context("activity retry")?;
+            assert_eq!(retry.members, vec![job.id.clone()]);
+            assert_eq!(retry.attempt, Some(retry_id));
+            assert!(retry.legacy);
+            Ok(())
+        })?;
+        assert!(observer.set("paused", &true).is_err());
+        assert!(store.job(&job.id.0).is_err());
+        assert!(store.retry_recipe(&job.id).is_err());
+        assert_eq!(
+            store.get::<serde_json::Value>(&retry_key)?,
+            Some(legacy_recipe)
+        );
+        let persisted: String = store
+            .db
+            .query_row("SELECT data FROM jobs", [], |row| row.get(0))?;
+        assert_eq!(persisted, legacy_job);
+
+        data["workflow"]["unsupported_setting"] = serde_json::json!(true);
+        store
+            .db
+            .execute("UPDATE jobs SET data=?", [serde_json::to_string(&data)?])?;
+        assert!(observer.activity_jobs().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn retired_runs_keep_only_the_latest_128_completion_signals() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path().join("state");
@@ -1397,6 +1708,11 @@ mod tests {
         assert!(completion.get("workflow").is_none());
         assert!(completion.get("commit").is_none());
         assert!(store.jobs()?.is_empty());
+        let receipts = store.activity_completions()?;
+        assert_eq!(receipts.len(), COMPLETION_LIMIT);
+        assert_eq!(receipts[0].id.0, "job-129");
+        assert_eq!(receipts[0].phase, Phase::Succeeded);
+        assert!(receipts[0].source.commit.is_none());
         drop(store);
         let bytes = fs::read(root.join("queue.sqlite3"))?;
         assert!(

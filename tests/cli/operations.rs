@@ -21,7 +21,7 @@ fn analysis_findings_allow_other_work_before_a_committed_repair() -> TestResult 
             }
         }))?,
     )?;
-    let follow = bounded_output(spawn(configured_command(
+    let follow = bounded_output(spawn(project.configured_command(
         &project.root,
         &config,
         &["submit", "--follow"],

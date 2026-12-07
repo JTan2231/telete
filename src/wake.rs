@@ -154,6 +154,10 @@ pub(crate) fn has_running_hooks(paths: &Paths, jobs: &[Job]) -> bool {
     jobs.iter().any(|job| job_has_running_hook(paths, job))
 }
 
+pub(crate) fn repair_waiting(paths: &Paths, jobs: &[Job], job: &Job) -> bool {
+    job.automatic_repair_pending() && !job.cancel_requested && has_running_hooks(paths, jobs)
+}
+
 fn result_output(result: &ProcessResult) -> Value {
     let state = if result.success() {
         "succeeded"

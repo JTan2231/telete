@@ -11,6 +11,9 @@ use git2::{Oid, Repository};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[cfg(feature = "scenario-tests")]
+#[path = "cli/activity.rs"]
+mod activity;
 #[path = "cli/operations.rs"]
 mod operations;
 #[path = "cli/recovery.rs"]
@@ -33,7 +36,7 @@ struct Project {
     repo: PathBuf,
     state: PathBuf,
     commit: String,
-    shared_queue: Option<PathBuf>,
+    shared_queue: PathBuf,
 }
 
 impl Project {
@@ -47,24 +50,28 @@ impl Project {
             root.join("telete.json"),
             r#"{"repo":"repo","state":"state","queue":"repository","check":{"program":"/usr/bin/true"}}"#,
         )?;
+        let shared_queue = root.join("shared-queue");
         Ok(Self {
             _temporary: temporary,
             root,
             repo,
             state,
             commit,
-            shared_queue: None,
+            shared_queue,
         })
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        self.configured_command(&self.root, Path::new("telete.json"), args)
+    }
+
+    fn configured_command(&self, directory: &Path, config: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_telete"));
-        if let Some(root) = &self.shared_queue {
-            command.env("TELETE_TEST_SHARED_QUEUE", root);
-        }
         command
-            .current_dir(&self.root)
-            .args(["--json", "--config", "telete.json"])
+            .env("TELETE_TEST_SHARED_QUEUE", &self.shared_queue)
+            .current_dir(directory)
+            .args(["--json", "--config"])
+            .arg(config)
             .args(args);
         command
     }
@@ -213,16 +220,6 @@ fn job_id(value: &str) -> TestResult<&str> {
         .ok_or_else(|| format!("submission has no job ID: {value}").into())
 }
 
-fn configured_command(directory: &Path, config: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_telete"));
-    command
-        .current_dir(directory)
-        .args(["--json", "--config"])
-        .arg(config)
-        .args(args);
-    command
-}
-
 fn checked_json(command: Command) -> TestResult<Value> {
     Ok(serde_json::from_str(&checked(command)?)?)
 }
@@ -249,9 +246,9 @@ fn commit_file(worktree: &Path, file: &str, source: &str) -> TestResult<String> 
     Ok(test_support::record(&repo, &[file], source)?.to_string())
 }
 
-fn finish_jobs(directory: &Path, config: &Path, ids: &[String]) -> TestResult {
+fn finish_jobs(project: &Project, directory: &Path, config: &Path, ids: &[String]) -> TestResult {
     for id in ids {
-        let result = checked_json(configured_command(directory, config, &["wait", id]))?;
+        let result = checked_json(project.configured_command(directory, config, &["wait", id]))?;
         assert_eq!(result["observation"], "terminal");
         assert_eq!(result["job"]["phase"], "succeeded");
     }
@@ -345,7 +342,8 @@ fn status_reports_queue_mode_without_initializing_repository_state() -> TestResu
         &config,
         r#"{"repo":"repo","state":"state","check":{"program":"/usr/bin/true"}}"#,
     )?;
-    let global_status = checked_json(configured_command(&project.root, &config, &["status"]))?;
+    let global_status =
+        checked_json(project.configured_command(&project.root, &config, &["status"]))?;
     assert_eq!(global_status["queue_mode"], "global");
     assert!(!project.state.exists());
     assert!(!project.repo.join(".git/telete").exists());
@@ -425,6 +423,7 @@ fn concurrent_first_submissions_publish_one_complete_queue() -> TestResult {
     }
     assert_eq!(ids.len(), 6);
     finish_jobs(
+        &project,
         &project.root,
         &project.root.join("telete.json"),
         &ids.into_iter().collect::<Vec<_>>(),
@@ -554,7 +553,7 @@ fn background_worker_batches_divergent_changes_into_one_release_then_stops() -> 
         let config = project.root.join(format!("{name}.json"));
         workflow["repo"] = json!(name);
         fs::write(&config, serde_json::to_vec(&workflow)?)?;
-        let submitted = checked_json(configured_command(&worktree, &config, &["submit"]))?;
+        let submitted = checked_json(project.configured_command(&worktree, &config, &["submit"]))?;
         commits.push(commit);
         ids.push(submitted["id"].as_str().ok_or("missing job ID")?.to_owned());
     }
@@ -702,7 +701,7 @@ fn manual_merge_waits_for_the_current_candidate_and_preserves_new_work() -> Test
             }
         }))?,
     )?;
-    let receipt = checked_json(configured_command(&worktree, &config, &["submit"]))?;
+    let receipt = checked_json(project.configured_command(&worktree, &config, &["submit"]))?;
     let id = receipt["id"].as_str().ok_or("missing job ID")?;
     let first = wait_for_prepared_merge(&project, id, None)?;
     assert!(!deployment.exists());
@@ -824,7 +823,7 @@ fn worktrees_share_order_controls_and_frozen_workflows() -> TestResult {
             contexts.push((output, name, stage, commit.clone()));
         }
         fs::write(&config, serde_json::to_vec(&workflow)?)?;
-        let submitted = checked_json(configured_command(&worktree, &config, &["submit"]))?;
+        let submitted = checked_json(project.configured_command(&worktree, &config, &["submit"]))?;
         assert_eq!(submitted["commit"], commit);
         assert_eq!(submitted["state_root"], json!(project.state));
         submissions.push(submitted);
@@ -850,7 +849,7 @@ fn worktrees_share_order_controls_and_frozen_workflows() -> TestResult {
         })
         .collect::<Result<Vec<_>, _>>()?;
     for ((worktree, config), expected) in configs.iter().zip([1, 2, 3]) {
-        let status = checked_json(configured_command(worktree, config, &["status"]))?;
+        let status = checked_json(project.configured_command(worktree, config, &["status"]))?;
         assert_eq!(status["state_root"], json!(project.state));
         assert_eq!(status["queue"].as_array().ok_or("missing queue")?.len(), 3);
         assert_eq!(submissions[expected - 1]["sequence"], expected);
@@ -866,7 +865,7 @@ fn worktrees_share_order_controls_and_frozen_workflows() -> TestResult {
     }
 
     let member = |index: usize, args: &[&str]| {
-        configured_command(&configs[index].0, &configs[index].1, args)
+        project.configured_command(&configs[index].0, &configs[index].1, args)
     };
     let paused = checked_json(member(1, &["status"]))?;
     assert_eq!(paused["paused"], true);
@@ -880,7 +879,7 @@ fn worktrees_share_order_controls_and_frozen_workflows() -> TestResult {
     std::thread::sleep(Duration::from_millis(150));
     assert!(!audit.exists());
     checked(project.command(&["maintenance", "release", "--owner", "test"]))?;
-    finish_jobs(&configs[2].0, &configs[2].1, &ids)?;
+    finish_jobs(&project, &configs[2].0, &configs[2].1, &ids)?;
     wait_for_worker_ownership(&project.state, false)?;
     assert_eq!(
         fs::read_to_string(audit)?.lines().collect::<Vec<_>>(),
@@ -906,7 +905,7 @@ fn nested_and_manual_worktrees_share_accepted_source_after_submitter_removal() -
     let child = project.root.join("child");
     let child_config = write_worktree_config(&child)?;
     let selected = commit_source(&child, "child committed source")?;
-    let nested = checked_json(configured_command(
+    let nested = checked_json(project.configured_command(
         &child,
         &child_config,
         &["worktree", "../nested"],
@@ -918,27 +917,27 @@ fn nested_and_manual_worktrees_share_accepted_source_after_submitter_removal() -
     let manual = project.root.join("manual");
     test_support::worktree(&project.repo, "manual", &manual, &project.commit)?;
     let manual_config = write_worktree_config(&manual)?;
-    let original = checked_json(configured_command(
+    let original = checked_json(project.configured_command(
         &child,
         &project.root.join("telete.json"),
         &["submit"],
     ))?;
     assert_eq!(original["commit"], project.commit);
     let original_id = original["id"].as_str().ok_or("missing job ID")?.to_owned();
-    let submitted = checked_json(configured_command(&child, &child_config, &["submit"]))?;
+    let submitted = checked_json(project.configured_command(&child, &child_config, &["submit"]))?;
     let id = submitted["id"].as_str().ok_or("missing job ID")?.to_owned();
     assert_eq!(submitted["commit"], selected);
     test_support::remove_worktree(&project.repo, &child)?;
     remove_branch(&project.repo, "child")?;
     assert!(!child.exists());
     for (directory, config) in [(&manual, &manual_config), (&nested_path, &nested_config)] {
-        let status = checked_json(configured_command(directory, config, &["status", &id]))?;
+        let status = checked_json(project.configured_command(directory, config, &["status", &id]))?;
         assert_eq!(status["state_root"], json!(project.state));
         assert_eq!(status["commit"], selected);
         assert!(!directory.join(".telete").exists());
     }
-    checked(configured_command(&manual, &manual_config, &["resume"]))?;
-    finish_jobs(&manual, &manual_config, &[original_id, id])?;
+    checked(project.configured_command(&manual, &manual_config, &["resume"]))?;
+    finish_jobs(&project, &manual, &manual_config, &[original_id, id])?;
     wait_for_worker_ownership(&project.state, false)?;
     assert_eq!(commit(&nested_path, "HEAD")?, selected);
     Ok(())
@@ -950,13 +949,13 @@ fn first_queue_mutation_binds_the_runtime_for_all_worktrees() -> TestResult {
     let manual = project.root.join("independent");
     test_support::worktree(&project.repo, "independent", &manual, &project.commit)?;
     let config = write_worktree_config(&manual)?;
-    checked_json(configured_command(&manual, &config, &["status"]))?;
+    checked_json(project.configured_command(&manual, &config, &["status"]))?;
     assert!(!manual.join(".telete").exists());
     assert!(!project.repo.join(".git/telete").exists());
     checked(project.command(&["worktree", "bound-child"]))?;
     assert!(!project.state.exists());
     assert!(!project.repo.join(".git/telete").exists());
-    checked(configured_command(&manual, &config, &["pause"]))?;
+    checked(project.configured_command(&manual, &config, &["pause"]))?;
     let selected_state = manual.join(".telete");
     let binding: Value =
         serde_json::from_slice(&fs::read(project.repo.join(".git/telete/queue.json"))?)?;
@@ -968,7 +967,7 @@ fn first_queue_mutation_binds_the_runtime_for_all_worktrees() -> TestResult {
     assert_eq!(shared["queue"][0]["id"], id);
     assert!(!project.state.exists());
     checked(project.command(&["resume"]))?;
-    checked(configured_command(&manual, &config, &["wait", id]))?;
+    checked(project.configured_command(&manual, &config, &["wait", id]))?;
     wait_for_worker_ownership(&selected_state, false)?;
     Ok(())
 }
@@ -985,7 +984,11 @@ fn shared_binding_failures_never_fall_back_to_a_local_runtime() -> TestResult {
     let saved_runtime = project.root.join("saved-runtime");
     fs::rename(&project.state, &saved_runtime)?;
     for operation in ["status", "submit"] {
-        let output = bounded_output(spawn(configured_command(&child, &config, &[operation]))?)?;
+        let output = bounded_output(spawn(project.configured_command(
+            &child,
+            &config,
+            &[operation],
+        ))?)?;
         assert!(
             !output.status.success(),
             "missing shared runtime was accepted"
@@ -1014,7 +1017,11 @@ fn shared_binding_failures_never_fall_back_to_a_local_runtime() -> TestResult {
     {
         fs::write(&binding, &contents)?;
         for operation in ["status", "submit"] {
-            let output = bounded_output(spawn(configured_command(&child, &config, &[operation]))?)?;
+            let output = bounded_output(spawn(project.configured_command(
+                &child,
+                &config,
+                &[operation],
+            ))?)?;
             assert!(
                 !output.status.success(),
                 "invalid shared binding was accepted"
@@ -1028,7 +1035,7 @@ fn shared_binding_failures_never_fall_back_to_a_local_runtime() -> TestResult {
         assert_eq!(fs::read(&binding)?, contents);
     }
     fs::write(&binding, saved_binding)?;
-    let status = checked_json(configured_command(&child, &config, &["status"]))?;
+    let status = checked_json(project.configured_command(&child, &config, &["status"]))?;
     assert_eq!(status["state_root"], json!(project.state));
     assert!(
         status["queue"]
@@ -1054,11 +1061,8 @@ fn worktree_creation_ignores_running_workers_and_queue_locks() -> TestResult {
     checked(project.command(&["worktree", "child"]))?;
     let child = project.root.join("child");
     let config = write_worktree_config(&child)?;
-    let result = checked_json(configured_command(
-        &child,
-        &config,
-        &["worktree", "../sibling"],
-    ))?;
+    let result =
+        checked_json(project.configured_command(&child, &config, &["worktree", "../sibling"]))?;
     assert!(result.get("state_root").is_none());
     assert!(project.root.join("sibling").is_dir());
     assert!(!child.join(".telete").exists());
