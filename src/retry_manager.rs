@@ -109,6 +109,7 @@ fn admit_members(
         let mut job = new_job(id.clone(), member.commit.clone(), member.workflow.clone());
         job.release_id = Some(leader.clone());
         job.retry_of = Some(member.id.clone());
+        job.change_base.clone_from(&member.change_base);
         job.shared_order = order;
         job.development_worktree
             .clone_from(&member.development_worktree);
@@ -154,12 +155,19 @@ fn receipt(previous: &JobId, recipe: &ReleaseRetry) -> Result<Value> {
 }
 
 fn inputs(recipe: &ReleaseRetry) -> impl Iterator<Item = &CommitId> {
-    std::iter::once(&recipe.base).chain(recipe.members.iter().map(|member| {
-        member
-            .checked
-            .as_ref()
-            .map_or(&member.commit, |checked| &checked.commit)
-    }))
+    std::iter::once(&recipe.base)
+        .chain(recipe.members.iter().map(|member| {
+            member
+                .checked
+                .as_ref()
+                .map_or(&member.commit, |checked| &checked.commit)
+        }))
+        .chain(
+            recipe
+                .members
+                .iter()
+                .filter_map(|member| member.change_base.as_ref()),
+        )
 }
 
 fn pin_name(release: &JobId, index: usize) -> String {
@@ -197,11 +205,22 @@ impl Worker<'_> {
                         commit: job.effective_commit().clone(),
                         analyzed: job.analyzed_commit.clone(),
                         repaired: job.repaired_commit.clone(),
+                        selected_checks: job.stage_attempt("check").map_or_else(
+                            Vec::new,
+                            |attempt| {
+                                attempt
+                                    .selected
+                                    .iter()
+                                    .map(|selected| selected.index)
+                                    .collect()
+                            },
+                        ),
                     })
                 } else {
                     job.recheck.clone()
                 },
                 workflow: job.workflow.clone(),
+                change_base: job.change_base.clone(),
                 development_worktree: job.development_worktree.clone(),
                 submission_worktree: job.submission_worktree.clone(),
             })

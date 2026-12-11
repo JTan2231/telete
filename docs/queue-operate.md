@@ -2,7 +2,7 @@
 
 Telete runs committed repository workflows on macOS. By default, projects
 under the same macOS account share one serial queue. The project config selects
-one required check command and optional fix, analysis, repair, preparation,
+required check commands and optional fix, analysis, repair, preparation,
 deployment, and wake commands. Telete owns scheduling and execution
 records. Configured commands own the meaning of their checks, outputs, and
 deployment effects.
@@ -282,9 +282,10 @@ The supported workflow fields are:
 | --- | --- | --- |
 | `fix` | absent | Apply tracked source corrections before checks. |
 | `amend_fix` | `false` | Fold tracked fixes into a replacement for the submitted commit. |
-| `analyze` | absent | Analyze source once and trigger repair on ordinary findings. |
-| `check` | required | Build or check the resulting source, including accepted repairs. |
-| `repair` | absent | Run a script to create a committed repair from a failed command's output. |
+| `analyze` | absent | Analyze the source with one command or an ordered command list and trigger repair on ordinary findings. |
+| `check` | required | Build or check the resulting source with one command or an ordered command list. |
+| `change_base` | primary branch | Select the Git revision to compare against for individual path-scoped CI. |
+| `repair` | absent | Run a script to create a committed repair from analysis findings or a failed check's output. |
 | `max_auto_repairs` | `1` | Limit automatic repair attempts for each job. Set `0` for manual repair on eligible failures. |
 | `amend_repair` | `false` | Fold an accepted job repair into a replacement for the source that triggered repair. |
 | `prepare` | absent | Prepare the selected release source after checks and any composition. |
@@ -330,6 +331,71 @@ reproducible execution. If the project needs a particular environment, cache,
 compiler target directory, or credential reference, select it in its commands
 and configuration. Environment values are not resolved relative to the config
 file and are not expanded by Telete.
+
+### Select CI commands by changed path
+
+`analyze`, `check`, and `batch.check` accept a single command object or a
+nonempty array of command objects in execution order. Give each command in an
+array an `id` that is unique within that stage. Add `inputs` to select a command
+when at least one of its patterns matches a changed path. A command without
+`inputs` runs for every candidate. If supplied, `inputs` must be a nonempty
+array.
+
+This example runs frontend and backend checks independently and shares one
+analyzer for changes to either or both.
+
+```json
+{
+  "repo": ".",
+  "state": ".telete",
+  "change_base": "main",
+  "analyze": {
+    "program": "ci/analyze.sh",
+    "inputs": ["frontend/**/*.swift", "backend/**/*.go"]
+  },
+  "check": [
+    {
+      "id": "frontend",
+      "program": "frontend/ci.sh",
+      "inputs": ["frontend/**/*.swift"]
+    },
+    {
+      "id": "backend",
+      "program": "backend/ci.sh",
+      "inputs": ["backend/**/*.go"]
+    }
+  ]
+}
+```
+
+Patterns are normalized repository-relative paths and match case-sensitive
+Git path bytes. Use `frontend/project.yml` for an exact path and `frontend/`
+for every path under a directory. `*` matches zero or more bytes within one
+component. A component of `**` matches zero or more components. For example,
+`frontend/**/*.swift` includes Swift files directly in `frontend/` and in its
+subdirectories. Add relevant shared files to each command that depends on them.
+Telete looks at committed tree changes, including additions, deletions, edits,
+mode changes, and both paths of a rename.
+
+By default, individual path-scoped CI compares from the merge base of the
+submitted commit and the repository's primary branch. Telete uses the enabled
+integration branch, `origin/HEAD`, local `main`, or local `master`, in that
+order. If it finds no primary branch, it uses the first parent of the submitted
+commit or the empty tree for a root commit. Set `change_base` to a branch, tag,
+or commit to select a comparison revision explicitly. For example, choose `main`
+to cover multiple commits on a feature branch based on `main`. A selected
+comparison revision must resolve to a commit and have a unique merge base with
+the submitted commit. If the submitted commit is already the comparison tip,
+its tree is the starting point, so any later automatic fixes can still match.
+Telete freezes the base at submission and uses it for the life of the job,
+including eligible release retries.
+
+Telete selects analysis and check commands using the commit they will run on,
+including committed automatic fixes. After a repair, a fresh check includes
+the preceding check selection and any commands newly matched by the repaired
+tree. A stage with an empty selection is reported as `skipped` and advances
+to the next configured stage. Combined checks use the
+[release comparison base](#check-and-repair-the-combined-candidate).
 
 ## Integrate before deployment
 
@@ -418,13 +484,14 @@ Individual fixes, analysis, checks, and repair limits may differ.
 
 With `batch.check`, the first member runs preliminary CI using its individual
 analysis and check commands. These commands are read-only for tracked source.
-The first successful check or ordinary analysis or check failure closes the
-group over compatible requests already admitted to the queue. Composition then
-uses each member's submitted commit. The other members proceed directly to the
-shared release, and source-changing repairs happen on the combined candidate.
+The first passing or skipped check, or an ordinary analysis or check failure,
+closes the group over compatible requests already admitted to the queue.
+Composition then uses each member's submitted commit. The other members proceed
+directly to the shared release, and source-changing repairs happen on the
+combined candidate.
 Without `batch.check`, each member runs its individual fixes, analysis, repair,
-and check as configured. The first successful check closes membership and the
-group waits for the other members to complete their own CI.
+and check as configured. The first passing or skipped check closes membership,
+and the group waits for the other members to complete their own CI.
 
 An incompatible request for the same target closes the compatible segment.
 Later submissions enter the next group, even if the first group has not
@@ -489,18 +556,21 @@ merge commit fails the release.
 
 ### Check and repair the combined candidate
 
-The `batch.check` command runs at stage `release_check` on the composed
-candidate. It receives that commit as `source.commit` and the frozen
-`inputs.batch.members` list. Include any analysis, tests, or builds required to
-validate that candidate. The command must preserve the selected commit and
-tracked source.
+`batch.check` runs at stage `release_check` on the composed candidate. With
+`inputs` configured, Telete compares the candidate's tree with the recorded
+release base, which is the last successful deployment for the target or the
+initial `batch.base`. A new composition gets a fresh selection. Each command
+receives the candidate as `source.commit` and the frozen `inputs.batch.members`
+list. Include any analysis, tests, or builds required to validate that candidate.
+Each command must preserve the selected commit and tracked source.
 
 When the check exits with an ordinary failure, Telete may run the configured
 `batch.repair` command at stage `release_repair` in the same checkout. Standard
 input contains that check's captured stdout followed by stderr. The repair
 must leave a clean tracked tree at detached HEAD with a new commit descended
 from the failed candidate. Telete retains that commit as the candidate and
-runs the batch check again.
+runs a fresh batch check with the preceding selection and any newly matched
+commands.
 
 `batch.max_auto_repairs` is a nonnegative integer that defaults to `1` and is
 frozen at submission. Set it to `0` to disable the combined repair command.
@@ -509,9 +579,9 @@ the destination branch moves and Telete recomposes, the new composition gets
 the full limit. Known repair command failures and invalid repair commits fail
 the release. An ordinary combined check failure also fails the release if the
 hook is absent or its limit is exhausted. Merge conflict repairs follow the
-`batch.merge_repair` contract. A passing combined check is required before
-preparation. Any project manifest that records the candidate SHA must account
-for source changes made by repair.
+`batch.merge_repair` contract. Before preparation, every selected combined check
+must pass or the stage must record an empty selection. Any project manifest
+that records the candidate SHA must account for source changes made by repair.
 
 ### Observe the release
 
@@ -560,7 +630,9 @@ Let an earlier worker settle before using batch checks or release retries.
 
 ## Command results and context
 
-Check success requires a successful command completion for the selected commit.
+Check success requires successful completion of every selected command for the
+selected commit. A failed check command stops the attempt. If no commands
+match, Telete records the stage as `skipped` and advances the workflow.
 Preparation and deployment success likewise require successful completion of
 their selected commands. An ordinary analysis failure or an ordinary check
 failure with analysis or repair configured enters the repair flow. An eligible
@@ -575,9 +647,12 @@ frozen or retained.
 `TELETE_CONTEXT` names the private JSON context file. Recorded context must match
 before launch. Retaining the exact command lets recovery reconcile the same
 execution instead of constructing another command from current settings.
+Detailed status for live jobs shows the comparison base, selected command IDs,
+and their results. After cleanup, Telete keeps a compact completion marker.
 
 The context contains the job and operation identity, stage, checkout,
-`source.commit`, parameters, inputs, and outputs. For a workflow with fixes,
+`source.commit`, parameters, inputs, and outputs. Commands from a stage array
+also receive their configured `command_id`. For a workflow with fixes,
 analysis, repair, or batching,
 `source.submitted_commit` preserves the submitted SHA and `source.result_ref`
 names the retained result. `source.commit` identifies the submitted source in
@@ -600,9 +675,11 @@ With analysis selected, `source.analyzed_commit` identifies the analyzed source
 from the analysis stage onward. After accepted repairs, `source.repaired_commit`
 identifies the accepted revision. `source.commit` selects the effective source
 for individual commands, including the replacement when `amend_repair` folds
-the repair into its base. `inputs.analysis` is null during analysis and names its
-output directory in later stages. Analysis outputs remain available after agent
-repair.
+the repair into its base. For a single analysis object, `inputs.analysis` is
+null during analysis and names its output directory in later stages when
+available. With an analysis array, `inputs.analysis_outputs` maps completed
+analysis command IDs to their output directories. Analysis outputs remain
+available after agent repair.
 
 Workflow stage standard input is closed except during automatic, batch, and
 merge repair.
@@ -613,13 +690,14 @@ authorizes another launch under the same execution identity.
 
 ## Repair a failed analysis or check
 
-An optional `analyze` command runs after automatic fixes and before `check`.
-It must preserve the selected commit and tracked source. A successful analysis
-continues to `check`. A known nonzero exit without a signal, timeout, start error,
-or output collection error triggers repair. An ordinary `check` failure
-also triggers repair if `analyze` or `repair` is configured. The command owns the
-meaning of its findings. Process failures retain the usual failure and recovery
-behavior.
+The optional `analyze` stage runs after automatic fixes and before `check`.
+Each selected command must preserve the same commit and tracked source. A known
+nonzero exit without a signal, timeout, start error, or output collection error
+is an ordinary finding. Telete collects ordinary findings in command order and
+enters repair after the analysis commands finish. A process or
+source-preservation failure stops the workflow. An ordinary `check` failure
+also triggers repair if `analyze` or `repair` is configured. The commands own the
+meaning of their findings.
 
 ### Automatic repair
 
@@ -628,14 +706,16 @@ Set the optional `repair` command in the workflow, for example
 integer limit, defaults to `1`, and is frozen at submission. Analysis and all
 checks share the same limit for that job. Set `0` to send eligible failures
 directly to manual repair. The job shows `repairing` while the command uses the
-execution slot. Standard input contains the triggering execution's captured
-stdout followed immediately by its captured stderr, with no added separator.
+execution slot. Standard input contains the failing check command's captured
+stdout followed immediately by its captured stderr, or each analysis finding's
+captured stdout and stderr in execution order.
 
 The script runs in the job's private checkout. It must exit successfully
 with a clean tracked tree and a new descendant commit at detached HEAD.
 Telete accepts that commit through the same handoff as `repair JOB REVISION`
-and requeues the job for a fresh check. Analysis runs once. A known script
-failure or invalid repair commit fails the job and retains diagnostics. Each
+and requeues the job for a fresh check using the accepted source. The original
+analysis evidence remains available. A known script failure or invalid repair
+commit fails the job and retains diagnostics. Each
 recorded automatic repair execution uses one attempt. Recovery reconciles the
 same execution and counts it once. Missing terminal evidence leaves it blocked.
 An eligible failure enters `awaiting_repair` when the hook is absent or the

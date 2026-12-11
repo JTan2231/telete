@@ -334,9 +334,7 @@ impl Worker<'_> {
                 .as_ref()
                 .context("release has no source")?;
             ensure!(
-                job.release_runs().iter().any(|run| {
-                    run.stage == "release_check" && run.commit == *candidate && run.result.success()
-                }),
+                job.has_passing_release_check(candidate),
                 "release source {candidate} has no successful check"
             );
         }

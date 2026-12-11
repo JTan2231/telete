@@ -39,7 +39,7 @@ fn fixture() -> Result<(tempfile::TempDir, ProjectConfig, CommitId)> {
         fix:None, amend_fix:false, analyze:None, repair:None, max_auto_repairs:1, amend_repair:false,
         check:crate::workflow::WorkflowCommand { program:"check.sh".into(), args:Vec::new(),
             timeout_seconds:Some(10), env:BTreeMap::from([("MARKER".into(),
-                paths.root.join("observed").display().to_string())]) },
+                paths.root.join("observed").display().to_string())]) }.into(), change_base:None,
         prepare:None, deploy:None, wake:None, wake_interval_seconds:crate::workflow::default_wake_interval_seconds(),
         batch:None, integration:None, parameters:json!({"suite":"fixture"}),
     }};
@@ -115,9 +115,9 @@ fn linked_checkouts_submit_in_one_order_with_their_selected_workflows() -> Resul
     fs::write(linked.join("payload.txt"), "feature source\n")?;
     let selected = record_commit(&linked)?;
     let mut workflow = project.workflow.clone();
-    workflow.check.program = "/bin/sh".into();
-    workflow.check.args = vec!["-c".into(), "printf '%s: ' \"$MODE\" >> \"$MARKER\"; cat payload.txt >> \"$MARKER\"".into()];
-    workflow.check.env.insert("MODE".into(), "feature workflow".into());
+    workflow.check.single_mut().program = "/bin/sh".into();
+    workflow.check.single_mut().args = vec!["-c".into(), "printf '%s: ' \"$MODE\" >> \"$MARKER\"; cat payload.txt >> \"$MARKER\"".into()];
+    workflow.check.single_mut().env.insert("MODE".into(), "feature workflow".into());
     let value = submit(&paths, &linked, "HEAD", workflow, project.queue)?;
     let second = value["id"].as_str().context("second id")?;
     assert_eq!(value["commit"], selected.0);
@@ -156,7 +156,7 @@ fn accepted_source_survives_removal_of_the_queue_origin_checkout() -> Result<()>
 #[test]
 fn failure_keeps_logs_and_modified_workspace_until_a_newer_run_finishes() -> Result<()> {
     let (_temporary, mut project, source) = fixture()?;
-    project.workflow.check = crate::workflow::WorkflowCommand { program:"/bin/sh".into(),
+    *project.workflow.check.single_mut() = crate::workflow::WorkflowCommand { program:"/bin/sh".into(),
         args:vec!["-c".into(), "printf output; printf diagnostic >&2; printf generated > extra; exit 7".into()],
         env:BTreeMap::new(), timeout_seconds:Some(10) };
     let (paths, failed_id) = enqueue(&project, "HEAD")?;
@@ -169,8 +169,8 @@ fn failure_keeps_logs_and_modified_workspace_until_a_newer_run_finishes() -> Res
     assert_eq!(fs::read_to_string(paths.job(&failed_id).join("worktree/extra"))?, "generated");
     assert!(paths.job(&failed_id).join("workflow-check-0.log").is_file());
     assert!(!Store::open(&paths.root)?.paused()?);
-    project.workflow.check.program = "/usr/bin/true".into();
-    project.workflow.check.args.clear();
+    project.workflow.check.single_mut().program = "/usr/bin/true".into();
+    project.workflow.check.single_mut().args.clear();
     let (_, cancelled) = enqueue(&project, "HEAD")?;
     cancel(&paths, &cancelled)?;
     worker_once(&paths)?;
@@ -188,7 +188,7 @@ fn failure_keeps_logs_and_modified_workspace_until_a_newer_run_finishes() -> Res
 #[test]
 fn a_new_failure_replaces_previous_failure_details() -> Result<()> {
     let (_temporary, mut project, _) = fixture()?;
-    project.workflow.check.program = "/usr/bin/false".into();
+    project.workflow.check.single_mut().program = "/usr/bin/false".into();
     let (paths, first) = enqueue(&project, "HEAD")?;
     assert_eq!(finish_run(&paths, &first)?["phase"], "failed");
     let (_, second) = enqueue(&project, "HEAD")?;
@@ -202,13 +202,13 @@ fn a_new_failure_replaces_previous_failure_details() -> Result<()> {
 #[test]
 fn queued_commands_keep_configured_overrides_without_capturing_host_environment() -> Result<()> {
     let (_temporary, mut project, _) = fixture()?;
-    project.workflow.check.program = "/bin/sh".into();
-    project.workflow.check.args = vec!["-c".into(), "printf '%s' \"$MODE\" >> \"$MARKER\"".into()];
-    project.workflow.check.env.insert("MODE".into(), "first".into());
+    project.workflow.check.single_mut().program = "/bin/sh".into();
+    project.workflow.check.single_mut().args = vec!["-c".into(), "printf '%s' \"$MODE\" >> \"$MARKER\"".into()];
+    project.workflow.check.single_mut().env.insert("MODE".into(), "first".into());
     let (paths, first) = enqueue(&project, "HEAD")?;
     let queued = Store::open(&paths.root)?.job(&first)?;
     assert!(serde_json::to_value(&queued)?.get("environment").is_none());
-    project.workflow.check.env.insert("MODE".into(), "second".into());
+    project.workflow.check.single_mut().env.insert("MODE".into(), "second".into());
     let (_, second) = enqueue(&project, "HEAD")?;
     finish_run(&paths, &first)?;
     finish_run(&paths, &second)?;
@@ -257,7 +257,7 @@ fn cancellation_at_a_stage_boundary_never_deploys() -> Result<()> {
 #[test]
 fn missing_command_is_a_retained_start_failure() -> Result<()> {
     let (_temporary, mut project, _) = fixture()?;
-    project.workflow.check.program = "missing-command".into();
+    project.workflow.check.single_mut().program = "missing-command".into();
     let (paths, id) = enqueue(&project, "HEAD")?;
     let value = finish_run(&paths, &id)?;
     assert_eq!(value["phase"], "failed");
@@ -372,7 +372,7 @@ fn automatic_edits_create_a_retained_telete_child_checked_and_deployed_as_source
         "observe_fix",
         [("MARKER".into(), project.state.join("source.json").display().to_string())],
     );
-    project.workflow.check = observer.clone();
+    *project.workflow.check.single_mut() = observer.clone();
     project.workflow.deploy = Some(observer);
     let (paths, id) = enqueue(&project, "HEAD")?;
     assert_eq!(worker_once(&paths)?["phase"], "fixing");
@@ -421,7 +421,7 @@ fn amend_fix_preserves_submitted_history_and_uses_the_retained_replacement() -> 
     project.workflow.amend_fix = true;
     project.workflow.fix = Some(fixture_command("stage_fix", []));
     let context_path = project.state.join("source.json");
-    project.workflow.check = fixture_command(
+    *project.workflow.check.single_mut() = fixture_command(
         "observe_fix",
         [("MARKER".into(), context_path.display().to_string())],
     );
@@ -531,8 +531,8 @@ fn recovery_reuses_the_retained_fix_commit_without_repeating_automatic_edits() -
 fn source_changes_after_automatic_edits_fail_without_claiming_an_uncertain_command() -> Result<()> {
     let (_temporary, mut project, _) = fixture()?;
     automatic_edits(&mut project, "printf corrected > payload.txt");
-    project.workflow.check.program = "/bin/sh".into();
-    project.workflow.check.args = vec!["-c".into(), "printf uncommitted > payload.txt".into()];
+    project.workflow.check.single_mut().program = "/bin/sh".into();
+    project.workflow.check.single_mut().args = vec!["-c".into(), "printf uncommitted > payload.txt".into()];
     let (paths, id) = enqueue(&project, "HEAD")?;
     let failed = finish_run(&paths, &id)?;
     assert_eq!(failed["phase"], "failed");
@@ -550,12 +550,12 @@ fn analysis_findings_release_the_queue_and_repairs_skip_analysis() -> Result<()>
         args: vec!["-c".into(), "printf analyzed >> \"$ANALYSIS_MARKER\"; exit 1".into()],
         env: BTreeMap::from([("ANALYSIS_MARKER".into(), marker.display().to_string())]),
         timeout_seconds: Some(10),
-    });
+    }.into());
     let context_path = project.state.join("check-context.json");
-    project.workflow.check.args.clear();
-    project.workflow.check.program = "/bin/sh".into();
-    project.workflow.check.args = vec!["-c".into(), "cat payload.txt >> \"$MARKER\"; cat \"$TELETE_CONTEXT\" > \"$SAVED_CONTEXT\"".into()];
-    project.workflow.check.env.insert("SAVED_CONTEXT".into(), context_path.display().to_string());
+    project.workflow.check.single_mut().args.clear();
+    project.workflow.check.single_mut().program = "/bin/sh".into();
+    project.workflow.check.single_mut().args = vec!["-c".into(), "cat payload.txt >> \"$MARKER\"; cat \"$TELETE_CONTEXT\" > \"$SAVED_CONTEXT\"".into()];
+    project.workflow.check.single_mut().env.insert("SAVED_CONTEXT".into(), context_path.display().to_string());
     let (paths, id) = enqueue(&project, "HEAD")?;
     worker_once(&paths)?;
     worker_once(&paths)?;
@@ -571,8 +571,8 @@ fn analysis_findings_release_the_queue_and_repairs_skip_analysis() -> Result<()>
 
     let mut other = project.workflow.clone();
     other.analyze = None;
-    other.check.program = "/usr/bin/true".into();
-    other.check.args.clear();
+    other.check.single_mut().program = "/usr/bin/true".into();
+    other.check.single_mut().args.clear();
     let submitted = submit(&paths, &project.repo, "HEAD", other, project.queue)?;
     let other_id = submitted["id"].as_str().context("other id")?;
     assert_eq!(finish_run(&paths, other_id)?["phase"], "succeeded");
@@ -608,7 +608,7 @@ fn interrupted_repair_handoff_reuses_its_selected_commit() -> Result<()> {
     let (_temporary, mut project, original) = fixture()?;
     project.workflow.analyze = Some(crate::workflow::WorkflowCommand {
         program: "/usr/bin/false".into(), args: vec![], env: BTreeMap::new(), timeout_seconds: Some(10),
-    });
+    }.into());
     let (paths, id) = enqueue(&project, "HEAD")?;
     worker_once(&paths)?;
     worker_once(&paths)?;
@@ -634,14 +634,14 @@ fn waiting_analysis_can_be_cancelled_and_analyzer_start_errors_still_fail() -> R
     let (_temporary, mut project, _) = fixture()?;
     project.workflow.analyze = Some(crate::workflow::WorkflowCommand {
         program: "/usr/bin/false".into(), args: vec![], env: BTreeMap::new(), timeout_seconds: Some(10),
-    });
+    }.into());
     let (paths, id) = enqueue(&project, "HEAD")?;
     worker_once(&paths)?;
     worker_once(&paths)?;
     assert_eq!(cancel(&paths, &id)?["phase"], "cancelled");
     worker_once(&paths)?;
     assert!(!paths.job(&id).exists());
-    project.workflow.analyze.as_mut().context("analysis")?.program = "/missing/telete-analyzer".into();
+    project.workflow.analyze.as_mut().context("analysis")?.single_mut().program = "/missing/telete-analyzer".into();
     let (_, failed) = enqueue(&project, "HEAD")?;
     assert_eq!(finish_run(&paths, &failed)?["phase"], "failed");
     assert!(status(&paths, None)?["awaiting_repair"].as_array().context("waiting list")?.is_empty());
@@ -657,9 +657,9 @@ fn build_repairs_repeat_only_the_check_and_preserve_the_original_analysis() -> R
         args: vec!["-c".into(), "printf analyzed >> \"$ANALYSIS_MARKER\"".into()],
         env: BTreeMap::from([("ANALYSIS_MARKER".into(), marker.display().to_string())]),
         timeout_seconds: Some(10),
-    });
-    project.workflow.check.program = "/bin/sh".into();
-    project.workflow.check.args = vec!["-c".into(), "test \"$(cat payload.txt)\" = done".into()];
+    }.into());
+    project.workflow.check.single_mut().program = "/bin/sh".into();
+    project.workflow.check.single_mut().args = vec!["-c".into(), "test \"$(cat payload.txt)\" = done".into()];
     let (paths, id) = enqueue(&project, "HEAD")?;
     for _ in 0..3 { worker_once(&paths)?; }
     assert_eq!(status(&paths, Some(&id))?["phase"], "awaiting_repair");
@@ -685,8 +685,8 @@ fn build_repairs_repeat_only_the_check_and_preserve_the_original_analysis() -> R
 }
 
 fn automatic_check_repair(project: &mut ProjectConfig, replacement: &str) {
-    project.workflow.check.program = "/bin/sh".into();
-    project.workflow.check.args = vec!["-c".into(),
+    project.workflow.check.single_mut().program = "/bin/sh".into();
+    project.workflow.check.single_mut().args = vec!["-c".into(),
         "if [ \"$(cat payload.txt)\" = done ]; then cat payload.txt >> \"$MARKER\"; else printf stdout; printf stderr >&2; exit 7; fi".into()];
     project.workflow.repair = Some(fixture_command(
         "repair",
@@ -760,9 +760,9 @@ fn identical_repair_tree_gets_a_fresh_check_of_the_same_commit() -> Result<()> {
     project.workflow.amend_repair = true;
     project.workflow.analyze = Some(crate::workflow::WorkflowCommand {
         program: "/usr/bin/true".into(), args: vec![], env: BTreeMap::new(), timeout_seconds: Some(10),
-    });
-    project.workflow.check.program = "/bin/sh".into();
-    project.workflow.check.args = vec!["-c".into(),
+    }.into());
+    project.workflow.check.single_mut().program = "/bin/sh".into();
+    project.workflow.check.single_mut().args = vec!["-c".into(),
         "if [ -f \"$MARKER\" ]; then printf second >> \"$MARKER\"; else printf first > \"$MARKER\"; exit 1; fi".into()];
     let (paths, id) = enqueue(&project, "HEAD")?;
     worker_once(&paths)?;
@@ -784,9 +784,9 @@ fn subsequent_manual_repair_uses_the_amended_result_as_its_base() -> Result<()> 
     project.workflow.amend_repair = true;
     project.workflow.analyze = Some(crate::workflow::WorkflowCommand {
         program: "/usr/bin/false".into(), args: vec![], env: BTreeMap::new(), timeout_seconds: Some(10),
-    });
-    project.workflow.check.program = "/bin/sh".into();
-    project.workflow.check.args = vec!["-c".into(), "test \"$(cat payload.txt)\" = done".into()];
+    }.into());
+    project.workflow.check.single_mut().program = "/bin/sh".into();
+    project.workflow.check.single_mut().args = vec!["-c".into(), "test \"$(cat payload.txt)\" = done".into()];
     let (paths, id) = enqueue(&project, "HEAD")?;
     worker_once(&paths)?;
     assert_eq!(worker_once(&paths)?["phase"], "awaiting_repair");
@@ -877,7 +877,7 @@ fn automatic_repairs_share_the_limit_between_analysis_and_checks_at_the_same_sha
         ],
         env: BTreeMap::new(),
         timeout_seconds: Some(10),
-    });
+    }.into());
     let (paths, id) = enqueue(&project, "HEAD")?;
     for _ in 0..12 {
         if worker_once(&paths)?["phase"] == "awaiting_repair" {

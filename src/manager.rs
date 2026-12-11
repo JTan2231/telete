@@ -94,6 +94,16 @@ fn submit_in(
         commit,
         workflow,
     );
+    if job.workflow.has_individual_inputs() {
+        job.change_base = git::change_base(
+            repo,
+            job.workflow.change_base.as_deref(),
+            job.workflow
+                .integration()
+                .map(|config| config.branch.as_str()),
+            &job.commit,
+        )?;
+    }
     job.submission_worktree = Some(git::repository(paths, repo)?);
     if job.workflow.integration().is_some() {
         job.development_worktree = git::development_worktree(paths, repo, &job.commit)?;
@@ -125,6 +135,7 @@ fn submit_in(
             None,
             &job.commit,
         )?;
+        retain_change_base(paths, &config.common_git_dir, &job)?;
         if let Some(batch) = &job.workflow.batch {
             git::advance(
                 paths,
@@ -154,6 +165,19 @@ fn submit_in(
     admitted.output()
 }
 
+fn retain_change_base(paths: &Paths, repo: &Path, job: &Job) -> Result<()> {
+    if let Some(base) = &job.change_base {
+        git::advance(
+            paths,
+            repo,
+            &git::private_ref(&format!("change-base-{}", job.id))?,
+            None,
+            base,
+        )?;
+    }
+    Ok(())
+}
+
 fn new_job(id: JobId, commit: CommitId, workflow: Workflow) -> Job {
     Job {
         id,
@@ -181,6 +205,8 @@ fn new_job(id: JobId, commit: CommitId, workflow: Workflow) -> Job {
         development_worktree: None,
         submission_worktree: None,
         workflow,
+        change_base: None,
+        stage_attempts: Vec::new(),
         runs: Vec::new(),
         operation: None,
         outcome: None,
@@ -938,6 +964,7 @@ impl Worker<'_> {
                     None,
                     &job.commit,
                 )?;
+                retain_change_base(self.paths, &self.config.common_git_dir, job)?;
                 if let Some(checked) = &job.recheck {
                     git::advance(
                         self.paths,
@@ -967,6 +994,7 @@ impl Worker<'_> {
                         Phase::Fixing
                     } else if job.workflow.analyze.is_some()
                         && !job.runs.iter().any(|run| run.stage == "analyze")
+                        && job.stage_attempt("analyze").is_none()
                     {
                         Phase::Analyzing
                     } else {
@@ -1090,6 +1118,14 @@ impl Worker<'_> {
                     &self.config.common_git_dir,
                     &format!("base-{}", job.id),
                     &CommitId::new(batch.base.clone())?,
+                )?;
+            }
+            if let Some(base) = &job.change_base {
+                git::forget(
+                    self.paths,
+                    &self.config.common_git_dir,
+                    &format!("change-base-{}", job.id),
+                    base,
                 )?;
             }
             let directory = self.paths.job(&job.id.0);

@@ -16,6 +16,8 @@ use tempfile::TempDir;
 mod activity;
 #[path = "cli/operations.rs"]
 mod operations;
+#[path = "cli/path_scoped.rs"]
+mod path_scoped;
 #[path = "cli/recovery.rs"]
 mod recovery;
 #[path = "cli/releases.rs"]

@@ -25,8 +25,8 @@ pub(crate) fn bind(
     job: &Job,
     operation: &str,
     stage: &str,
+    command_id: Option<&str>,
     inputs: &Value,
-    outputs: &Value,
     mut command: CommandSpec,
 ) -> Result<CommandSpec> {
     let context = directory(paths, job, operation)?.join("context.json");
@@ -59,9 +59,8 @@ pub(crate) fn bind(
     {
         source["checked_commit"] = json!(job.effective_commit());
     }
-    command.context = Some(CommandContext {
-        path: context,
-        value: json!({
+    let output = paths.job(&job.id.0).join("outputs").join(operation);
+    let mut value = json!({
             "id": format!("{}/{operation}", job.id),
             "job_id": job.id,
             "stage": stage,
@@ -69,8 +68,14 @@ pub(crate) fn bind(
             "source": source,
             "parameters": job.workflow.parameters,
             "inputs": inputs,
-            "outputs": outputs,
-        }),
+            "outputs": {"directory": output},
+    });
+    if let Some(id) = command_id {
+        value["command_id"] = json!(id);
+    }
+    command.context = Some(CommandContext {
+        path: context,
+        value,
     });
     Ok(command)
 }

@@ -223,6 +223,8 @@ pub(crate) struct RecheckSource {
     pub commit: CommitId,
     pub analyzed: Option<CommitId>,
     pub repaired: Option<CommitId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_checks: Vec<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -231,6 +233,8 @@ pub(crate) struct RetryMember {
     pub commit: CommitId,
     pub checked: Option<RecheckSource>,
     pub workflow: Workflow,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_base: Option<CommitId>,
     pub development_worktree: Option<crate::git::DevelopmentWorktree>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_worktree: Option<PathBuf>,
@@ -295,6 +299,92 @@ pub(crate) struct RepairBudget {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct SelectedCommand {
+    pub index: usize,
+    pub id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StageOutcome {
+    Succeeded,
+    Skipped,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StageAttempt {
+    pub stage: String,
+    pub base: Option<CommitId>,
+    pub commit: CommitId,
+    pub selected: Vec<SelectedCommand>,
+    pub first_run: usize,
+    pub settled: usize,
+    pub outcome: Option<StageOutcome>,
+}
+
+impl StageAttempt {
+    pub(crate) fn runs<'a>(&self, runs: &'a [StageRun]) -> Option<&'a [StageRun]> {
+        runs.get(self.first_run..self.first_run.checked_add(self.settled)?)
+    }
+
+    fn add_status(&self, job: &Job, phase: Phase, value: &mut serde_json::Value) {
+        let runs = self.runs(&job.runs).unwrap_or_default();
+        let operation = job.operation.as_ref().filter(|op| op.phase == phase);
+        value["operation"] = serde_json::json!(
+            operation
+                .map(|op| &op.name)
+                .or_else(|| runs.last().map(|run| &run.operation))
+        );
+        value["base"] = serde_json::json!(self.base);
+        value["commands"] = serde_json::Value::Array(self.selected.iter().enumerate().map(|(index, selected)| {
+            let run = runs.get(index);
+            let operation = operation.filter(|_| index == self.settled);
+            let status = if let Some(run) = run {
+                if run.result.success() { "succeeded" } else { "failed" }
+            } else if operation.is_some() {
+                if job.unresolved { "unresolved" } else { "running" }
+            } else if self.outcome.is_some() || job.phase.terminal() {
+                "not_run"
+            } else {
+                "pending"
+            };
+            serde_json::json!({
+                "id": selected.id,
+                "operation": run.map(|run| &run.operation).or_else(|| operation.map(|op| &op.name)),
+                "status": status,
+            })
+        }).collect());
+    }
+
+    fn passed(&self, commit: &CommitId, runs: &[StageRun]) -> bool {
+        if &self.commit != commit {
+            return false;
+        }
+        match self.outcome {
+            Some(StageOutcome::Skipped) => self.selected.is_empty() && self.settled == 0,
+            Some(StageOutcome::Succeeded) => {
+                !self.selected.is_empty()
+                    && self.settled == self.selected.len()
+                    && self.runs(runs).is_some_and(|runs| {
+                        runs.iter().zip(&self.selected).all(|(run, selected)| {
+                            run.stage == self.stage
+                                && run.commit == self.commit
+                                && run.result.success()
+                                && run.command.context.as_ref().is_some_and(|context| {
+                                    context.value["command_id"].as_str() == selected.id.as_deref()
+                                })
+                        })
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 // Persist orthogonal facts independently of the phase: cancellation
 // and uncertain operations can coexist and must survive recovery.
 pub(crate) struct Job {
@@ -339,6 +429,10 @@ pub(crate) struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_worktree: Option<PathBuf>,
     pub workflow: Workflow,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_base: Option<CommitId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_attempts: Vec<StageAttempt>,
     pub runs: Vec<StageRun>,
     pub operation: Option<Operation>,
     pub outcome: Option<Phase>,
@@ -359,9 +453,38 @@ impl Job {
     }
 
     pub(crate) fn has_passing_check(&self) -> bool {
-        self.runs.iter().any(|run| {
-            run.stage == "check" && run.commit == *self.effective_commit() && run.result.success()
-        })
+        self.passed_stage("check", self.effective_commit(), &self.runs)
+    }
+
+    pub(crate) fn has_passing_release_check(&self, candidate: &CommitId) -> bool {
+        self.passed_stage("release_check", candidate, self.release_runs())
+    }
+
+    fn passed_stage(&self, stage: &str, commit: &CommitId, runs: &[StageRun]) -> bool {
+        if self
+            .workflow
+            .stage_commands(stage)
+            .is_some_and(|commands| !commands.is_legacy())
+        {
+            self.stage_attempt(stage)
+                .is_some_and(|attempt| attempt.passed(commit, &self.runs))
+        } else {
+            runs.iter()
+                .any(|run| run.stage == stage && &run.commit == commit && run.result.success())
+        }
+    }
+
+    pub(crate) fn stage_attempt(&self, stage: &str) -> Option<&StageAttempt> {
+        let first = if stage == "release_check" {
+            self.release_commit.as_ref()?;
+            self.runs.len() - self.release_runs().len()
+        } else {
+            0
+        };
+        self.stage_attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.stage == stage && attempt.first_run >= first)
     }
 
     pub(crate) fn pending_repair(&self) -> Option<(&CommitId, &CommitId)> {
@@ -405,6 +528,7 @@ impl Job {
         } else if stage == "analyze" {
             self.analyzed_commit
                 .as_ref()
+                .or_else(|| self.stage_attempt(stage).map(|attempt| &attempt.commit))
                 .unwrap_or_else(|| self.effective_commit())
         } else if matches!(stage, "compose" | "merge_repair") {
             self.batch.as_ref().map_or_else(
@@ -568,10 +692,85 @@ impl Job {
         ]
     }
 
+    fn stage_output(&self, stage: &str, requested: bool, phase: Phase) -> serde_json::Value {
+        let active = self
+            .operation
+            .as_ref()
+            .is_some_and(|operation| operation.phase == phase)
+            || self.phase == phase;
+        let stopped = self.stopped_phase == Some(phase);
+        let composing = matches!(stage, "compose" | "merge_repair");
+        let run = self.stage_run(stage, active);
+        let attempt = self.stage_attempt(stage).filter(|attempt| {
+            &attempt.commit == self.stage_commit(stage)
+                && (stage != "check" || !matches!(self.phase, Phase::Queued | Phase::Starting))
+        });
+        let status = if !requested {
+            "not_requested"
+        } else if (active || stopped) && self.unresolved {
+            "unresolved"
+        } else if self.phase == phase && self.automatic_repair_pending() {
+            "pending"
+        } else if composing && active {
+            "running"
+        } else if stage == "merge" && self.merged_commit.is_some() {
+            "succeeded"
+        } else if stage == "merge" && self.phase == Phase::WaitingMerge {
+            "waiting"
+        } else if matches!(stage, "repair" | "merge_repair" | "release_repair")
+            && stopped
+            && self.outcome == Some(Phase::Failed)
+        {
+            "failed"
+        } else if let Some(attempt) = attempt {
+            match attempt.outcome {
+                Some(StageOutcome::Skipped) => "skipped",
+                Some(StageOutcome::Succeeded) => "succeeded",
+                Some(StageOutcome::Failed)
+                    if stage == "analyze" && self.accepted_repair().is_some() =>
+                {
+                    "accepted_after_repair"
+                }
+                Some(StageOutcome::Failed) => "failed",
+                None if stopped && self.outcome == Some(Phase::Failed) => "failed",
+                None if active => "running",
+                None if self.phase.terminal() => "not_run",
+                None => "pending",
+            }
+        } else if let Some(run) = run {
+            if run.result.success() {
+                "succeeded"
+            } else if stage == "analyze" && self.accepted_repair().is_some() {
+                "accepted_after_repair"
+            } else {
+                "failed"
+            }
+        } else if stopped && self.outcome == Some(Phase::Failed) {
+            "failed"
+        } else if active {
+            "running"
+        } else if self.phase.terminal() || self.outcome.is_some() {
+            "not_run"
+        } else {
+            "pending"
+        };
+        let mut value = serde_json::json!({
+            "stage": stage,
+            "status": status,
+            "commit": run.map_or_else(|| self.stage_commit(stage), |run| &run.commit),
+            "operation": run.map(|run| &run.operation),
+        });
+        if let Some(attempt) = attempt {
+            attempt.add_status(self, phase, &mut value);
+        }
+        value
+    }
+
     pub(crate) fn output(&self) -> Result<serde_json::Value> {
         let mut value = serde_json::to_value(self)?;
         if let Some(fields) = value.as_object_mut() {
             fields.remove("submission_worktree");
+            fields.remove("stage_attempts");
         }
         if self.resulting_commit.is_some() {
             value["result_ref"] = serde_json::json!(crate::git::result_ref(&self.id.0)?);
@@ -600,56 +799,7 @@ impl Job {
                             | "merge"
                     ) || *requested
                 })
-                .map(|(stage, requested, phase)| {
-                    let active = self
-                        .operation
-                        .as_ref()
-                        .is_some_and(|operation| operation.phase == phase)
-                        || self.phase == phase;
-                    let stopped = self.stopped_phase == Some(phase);
-                    let composing = matches!(stage, "compose" | "merge_repair");
-                    let run = self.stage_run(stage, active);
-                    let status = if !requested {
-                        "not_requested"
-                    } else if (active || stopped) && self.unresolved {
-                        "unresolved"
-                    } else if self.phase == phase && self.automatic_repair_pending() {
-                        "pending"
-                    } else if composing && active {
-                        "running"
-                    } else if stage == "merge" && self.merged_commit.is_some() {
-                        "succeeded"
-                    } else if stage == "merge" && self.phase == Phase::WaitingMerge {
-                        "waiting"
-                    } else if matches!(stage, "repair" | "merge_repair" | "release_repair")
-                        && stopped
-                        && self.outcome == Some(Phase::Failed)
-                    {
-                        "failed"
-                    } else if let Some(run) = run {
-                        if run.result.success() {
-                            "succeeded"
-                        } else if stage == "analyze" && self.accepted_repair().is_some() {
-                            "accepted_after_repair"
-                        } else {
-                            "failed"
-                        }
-                    } else if stopped && self.outcome == Some(Phase::Failed) {
-                        "failed"
-                    } else if active {
-                        "running"
-                    } else if self.phase.terminal() || self.outcome.is_some() {
-                        "not_run"
-                    } else {
-                        "pending"
-                    };
-                    serde_json::json!({
-                        "stage": stage,
-                        "status": status,
-                        "commit": run.map_or_else(|| self.stage_commit(stage), |run| &run.commit),
-                        "operation": run.map(|run| &run.operation),
-                    })
-                })
+                .map(|(stage, requested, phase)| self.stage_output(stage, requested, phase))
                 .collect(),
         );
         Ok(value)
@@ -1511,6 +1661,8 @@ mod tests {
                 "check": {"program": "/bin/true"},
                 "parameters": {"debug": "private-run-diagnostic-sentinel"},
             }))?,
+            change_base: None,
+            stage_attempts: Vec::new(),
             runs: Vec::new(),
             operation: None,
             outcome: Some(Phase::Succeeded),
@@ -1580,6 +1732,29 @@ mod tests {
                 .iter()
                 .any(|stage| stage["stage"] == "compose")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_analysis_preserves_its_source_after_a_check_repair() -> Result<()> {
+        let mut job = fixture_job(0)?;
+        job.workflow = serde_json::from_value(serde_json::json!({
+            "analyze": {"program":"/bin/true", "inputs":["docs/"]},
+            "check": {"program":"/bin/true"},
+        }))?;
+        job.stage_attempts.push(StageAttempt {
+            stage: "analyze".into(),
+            base: None,
+            commit: job.commit.clone(),
+            selected: Vec::new(),
+            first_run: 0,
+            settled: 0,
+            outcome: Some(StageOutcome::Skipped),
+        });
+        job.resulting_commit = Some(CommitId::new("b".repeat(40))?);
+        let analyze = job.stage_output("analyze", true, Phase::Analyzing);
+        assert_eq!(analyze["status"], "skipped");
+        assert_eq!(analyze["commit"], job.commit.0);
         Ok(())
     }
 

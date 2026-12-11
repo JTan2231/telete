@@ -1,6 +1,6 @@
 //! Configured project commands, frozen with each submission.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -82,6 +82,242 @@ impl WorkflowCommand {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StageCommandFile")]
+pub(crate) struct StageCommand {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs: Option<Vec<String>>,
+    #[serde(flatten)]
+    command: WorkflowCommand,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StageCommandFile {
+    id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_inputs")]
+    inputs: Option<Vec<String>>,
+    program: PathBuf,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+fn deserialize_inputs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
+impl From<StageCommandFile> for StageCommand {
+    fn from(file: StageCommandFile) -> Self {
+        Self {
+            id: file.id,
+            inputs: file.inputs,
+            command: WorkflowCommand {
+                program: file.program,
+                args: file.args,
+                timeout_seconds: file.timeout_seconds,
+                env: file.env,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StageCommands {
+    Single(StageCommand),
+    List(Vec<StageCommand>),
+}
+
+impl StageCommands {
+    fn commands(&self) -> &[StageCommand] {
+        match self {
+            Self::Single(command) => std::slice::from_ref(command),
+            Self::List(commands) => commands,
+        }
+    }
+
+    fn single(&self) -> Option<&WorkflowCommand> {
+        match self {
+            Self::Single(command) => Some(&command.command),
+            Self::List(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn single_mut(&mut self) -> &mut WorkflowCommand {
+        match self {
+            Self::Single(command) => &mut command.command,
+            Self::List(_) => panic!("expected a single test command"),
+        }
+    }
+
+    pub(crate) fn is_list(&self) -> bool {
+        matches!(self, Self::List(_))
+    }
+
+    pub(crate) fn is_legacy(&self) -> bool {
+        matches!(self, Self::Single(command) if command.id.is_none() && command.inputs.is_none())
+    }
+
+    pub(crate) fn has_inputs(&self) -> bool {
+        self.commands()
+            .iter()
+            .any(|command| command.inputs.is_some())
+    }
+
+    pub(crate) fn entry(&self, index: usize) -> Option<(&WorkflowCommand, Option<&str>)> {
+        self.commands()
+            .get(index)
+            .map(|command| (&command.command, command.id.as_deref()))
+    }
+
+    pub(crate) fn selected(&self, changes: &[Vec<u8>]) -> Vec<usize> {
+        self.commands()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let matched = entry.inputs.as_ref().is_none_or(|inputs| {
+                    inputs
+                        .iter()
+                        .any(|input| changes.iter().any(|path| matches_input(input, path)))
+                });
+                matched.then_some(index)
+            })
+            .collect()
+    }
+
+    fn validate(&self, stage: &str) -> Result<()> {
+        ensure!(
+            !self.commands().is_empty(),
+            "{stage} requires at least one command"
+        );
+        let mut ids = BTreeSet::new();
+        for entry in self.commands() {
+            ensure!(
+                !self.is_list() || entry.id.is_some(),
+                "{stage} commands require an id"
+            );
+            if let Some(id) = entry.id.as_deref() {
+                ensure!(
+                    valid_command_id(id),
+                    "{stage} has an invalid command id: {id}"
+                );
+                ensure!(ids.insert(id), "{stage} has a duplicate command id: {id}");
+            }
+            entry.command.validate(stage)?;
+            if let Some(inputs) = &entry.inputs {
+                ensure!(
+                    !inputs.is_empty(),
+                    "{stage} command inputs must not be empty"
+                );
+                for input in inputs {
+                    ensure!(
+                        valid_input(input),
+                        "{stage} has an invalid input pattern: {input:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl From<WorkflowCommand> for StageCommands {
+    fn from(command: WorkflowCommand) -> Self {
+        Self::Single(StageCommand {
+            id: None,
+            inputs: None,
+            command,
+        })
+    }
+}
+
+fn valid_command_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn valid_input(input: &str) -> bool {
+    input
+        .strip_suffix('/')
+        .unwrap_or(input)
+        .split('/')
+        .all(|part| {
+            !part.is_empty()
+                && !matches!(part, "." | "..")
+                && !part.contains('\0')
+                && (part == "**" || !part.contains("**"))
+        })
+}
+
+fn matches_input(input: &str, path: &[u8]) -> bool {
+    let (pattern, directory) = input
+        .strip_suffix('/')
+        .map_or((input, false), |prefix| (prefix, true));
+    let components: Vec<_> = path.split(|byte| *byte == b'/').collect();
+    let mut prefixes = vec![false; components.len() + 1];
+    prefixes[0] = true;
+    for part in pattern.split('/') {
+        if part == "**" {
+            // A recursive wildcard can consume zero components or extend any
+            // prefix that matched before it by one or more components.
+            for end in 1..prefixes.len() {
+                prefixes[end] |= prefixes[end - 1];
+            }
+        } else {
+            for end in (1..prefixes.len()).rev() {
+                prefixes[end] =
+                    prefixes[end - 1] && matches_component(part.as_bytes(), components[end - 1]);
+            }
+            prefixes[0] = false;
+        }
+    }
+    if directory {
+        prefixes[..components.len()].contains(&true)
+    } else {
+        prefixes[components.len()]
+    }
+}
+
+fn matches_component(mut pattern: &[u8], path: &[u8]) -> bool {
+    let Some(star) = pattern.iter().position(|byte| *byte == b'*') else {
+        return pattern == path;
+    };
+    let Some(path) = path.strip_prefix(&pattern[..star]) else {
+        return false;
+    };
+    pattern = &pattern[star + 1..];
+    let Some(last_star) = pattern.iter().rposition(|byte| *byte == b'*') else {
+        return path.ends_with(pattern);
+    };
+    let Some(mut path) = path.strip_suffix(&pattern[last_star + 1..]) else {
+        return false;
+    };
+    for part in pattern[..last_star]
+        .split(|byte| *byte == b'*')
+        .filter(|part| !part.is_empty())
+    {
+        let Some(start) = path.windows(part.len()).position(|window| window == part) else {
+            return false;
+        };
+        path = &path[start + part.len()..];
+    }
+    true
+}
+
 fn empty_parameters() -> serde_json::Value {
     serde_json::json!({})
 }
@@ -113,7 +349,7 @@ pub(crate) struct BatchConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_repair: Option<WorkflowCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check: Option<WorkflowCommand>,
+    pub check: Option<StageCommands>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair: Option<WorkflowCommand>,
     #[serde(
@@ -193,8 +429,10 @@ pub(crate) struct Workflow {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub amend_fix: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub analyze: Option<WorkflowCommand>,
-    pub check: WorkflowCommand,
+    pub analyze: Option<StageCommands>,
+    pub check: StageCommands,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair: Option<WorkflowCommand>,
     #[serde(
@@ -236,11 +474,26 @@ impl Workflow {
             .filter(|config| config.mode != IntegrationMode::Off)
     }
 
+    pub(crate) fn stage_commands(&self, stage: &str) -> Option<&StageCommands> {
+        match stage {
+            "analyze" => self.analyze.as_ref(),
+            "check" => Some(&self.check),
+            "release_check" => self.batch.as_ref().and_then(|batch| batch.check.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_individual_inputs(&self) -> bool {
+        self.check.has_inputs() || self.analyze.as_ref().is_some_and(StageCommands::has_inputs)
+    }
+
     pub(crate) fn command(&self, stage: &str) -> Result<&WorkflowCommand> {
         match stage {
             "fix" => self.fix.as_ref().context("automatic fixes not selected"),
-            "analyze" => self.analyze.as_ref().context("analysis not selected"),
-            "check" => Ok(&self.check),
+            "analyze" | "check" | "release_check" => self
+                .stage_commands(stage)
+                .and_then(StageCommands::single)
+                .with_context(|| format!("{stage} has no single command")),
             "repair" => self
                 .repair
                 .as_ref()
@@ -255,11 +508,6 @@ impl Workflow {
                 .as_ref()
                 .and_then(|batch| batch.merge_repair.as_ref())
                 .context("merge repair not selected"),
-            "release_check" => self
-                .batch
-                .as_ref()
-                .and_then(|batch| batch.check.as_ref())
-                .context("release check not selected"),
             "release_repair" => self
                 .batch
                 .as_ref()
@@ -275,6 +523,12 @@ impl Workflow {
         ensure!(
             self.parameters.is_object(),
             "workflow parameters must be an object"
+        );
+        ensure!(
+            self.change_base
+                .as_deref()
+                .is_none_or(|revision| !revision.is_empty() && !revision.contains('\0')),
+            "change_base must be a nonempty Git revision without NUL"
         );
         if let Some(command) = &self.fix {
             command.validate("fix")?;
@@ -354,8 +608,10 @@ struct ProjectFile {
     #[serde(default)]
     amend_fix: bool,
     #[serde(default)]
-    analyze: Option<WorkflowCommand>,
-    check: WorkflowCommand,
+    analyze: Option<StageCommands>,
+    check: StageCommands,
+    #[serde(default)]
+    change_base: Option<String>,
     #[serde(default)]
     repair: Option<WorkflowCommand>,
     #[serde(default = "default_max_auto_repairs")]
@@ -433,6 +689,7 @@ pub(crate) fn read(path: &Path) -> Result<ProjectConfig> {
         amend_fix: file.amend_fix,
         analyze: file.analyze,
         check: file.check,
+        change_base: file.change_base,
         repair: file.repair,
         max_auto_repairs: file.max_auto_repairs,
         amend_repair: file.amend_repair,
@@ -488,11 +745,11 @@ mod tests {
         workflow.validate()?;
         assert_eq!(workflow.parameters, json!({}));
         assert_eq!(
-            workflow.check.args,
+            workflow.command("check")?.args,
             ["one two", "$(touch /tmp/no)", "", "--x=y"]
         );
         assert_eq!(
-            workflow.check.program(Path::new("/checkout")),
+            workflow.command("check")?.program(Path::new("/checkout")),
             Path::new("/checkout/scripts/check")
         );
         assert!(workflow.deploy.is_some());
@@ -502,6 +759,72 @@ mod tests {
     #[test]
     fn deployment_does_not_require_preparation() -> Result<()> {
         workflow(json!({"check":{"program":"check"},"deploy":{"program":"deploy"}})).validate()
+    }
+
+    #[test]
+    fn scoped_commands_select_in_order_once_per_matching_entry() -> Result<()> {
+        let selected = workflow(json!({
+            "change_base":"refs/heads/trunk",
+            "analyze":{"program":"ci/analyze", "inputs":["frontend/**/*.swift", "backend/"]},
+            "check":[
+                {"id":"backend", "program":"ci/backend", "inputs":["backend/"]},
+                {"id":"frontend", "program":"ci/frontend", "inputs":["frontend/**/*.swift"]},
+                {"id":"always", "program":"ci/always"}
+            ]
+        }));
+        selected.validate()?;
+        assert!(selected.has_individual_inputs());
+        let analyze = selected.analyze.as_ref().context("analyze commands")?;
+        assert!(!analyze.is_legacy());
+        assert!(!analyze.is_list());
+        let paths = [b"frontend/Ui.swift".to_vec(), b"backend/\xff.go".to_vec()];
+        assert_eq!(analyze.selected(&paths), [0]);
+        assert_eq!(selected.check.selected(&paths), [0, 1, 2]);
+        let paths = [
+            b"frontend/nested/Ui.swift".to_vec(),
+            b"backend-aux/api.go".to_vec(),
+        ];
+        assert_eq!(selected.check.selected(&paths), [1, 2]);
+        let paths = [b"frontend/nested/Ui.SWIFT".to_vec(), b"backend".to_vec()];
+        assert_eq!(selected.check.selected(&paths), [2]);
+        assert!(analyze.selected(&[]).is_empty());
+        assert_eq!(
+            serde_json::from_value::<Workflow>(serde_json::to_value(&selected)?)?,
+            selected
+        );
+        let old = workflow(json!({"check":{"program":"check"}}));
+        assert!(old.check.is_legacy());
+        assert_eq!(
+            serde_json::to_value(old.check)?,
+            serde_json::to_value(WorkflowCommand {
+                program: "check".into(),
+                args: Vec::new(),
+                timeout_seconds: None,
+                env: BTreeMap::new(),
+            })?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_command_lists_and_inputs_are_rejected() {
+        for check in [
+            json!([]),
+            json!([{"program":"ci/check"}]),
+            json!([{"id":"x", "program":"ci/check"}, {"id":"x", "program":"ci/other"}]),
+            json!({"program":"ci/check", "inputs":[]}),
+            json!({"program":"ci/check", "inputs":["../backend/"]}),
+            json!({"program":"ci/check", "inputs":["/frontend/*.swift"]}),
+            json!({"program":"ci/check", "inputs":["backend/a**z"]}),
+        ] {
+            assert!(workflow(json!({"check":check})).validate().is_err());
+        }
+        for check in [
+            json!({"program":"ci/check", "unknown":true}),
+            json!({"program":"ci/check", "inputs":null}),
+        ] {
+            assert!(serde_json::from_value::<Workflow>(json!({"check":check})).is_err());
+        }
     }
 
     #[test]

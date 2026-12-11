@@ -276,8 +276,9 @@ fn command_evidence(paths: &Paths, job: &Job, phase: Phase) -> Result<Option<Ope
         .runs
         .iter()
         .enumerate()
-        .next_back()
-        .filter(|(_, run)| run.stage == stage)
+        .rev()
+        .take_while(|(_, run)| run.stage == stage)
+        .find(|(_, run)| job.phase != Phase::AwaitingRepair || !run.result.success())
     else {
         return Ok(None);
     };

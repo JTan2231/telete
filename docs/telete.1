@@ -17,7 +17,7 @@ telete \- queue committed repository workflows
 .B telete
 runs committed source from a local Git repository on macOS.
 A project JSON configuration selects the repository, initial private runtime
-directory, required check command, optional fix, analysis, repair, preparation,
+directory, required check commands, optional fix, analysis, repair, preparation,
 deployment, and wake commands, and parameters.
 Each submitted job starts from one exact commit in a private checkout.
 By default, projects under the same macOS account share one execution slot.
@@ -379,18 +379,26 @@ keeps the original ordered parents, author identity and date, and message.
 Telete is the committer. A companion ref retains the original commit.
 .TP
 .B analyze
-Optional command object run after fixes and before checks. It preserves tracked
-source. A known nonzero exit without process or collection errors triggers
-repair.
+Optional command object or ordered command array run after fixes and before
+checks. Every selected command preserves the analyzed commit and tracked
+source. Telete collects ordinary nonzero findings in order and enters repair
+after analysis finishes. Process and source-preservation failures stop the
+workflow.
 .TP
 .B check
-Required command object for checking the resulting commit.
+Required command object or ordered command array for checking the resulting
+commit. The first failed command stops the attempt.
+.TP
+.B change_base
+Optional Git revision for selecting individual CI commands by changed path.
+Telete freezes its merge base with the submitted commit at submission.
+See PATH-SCOPED CI.
 .TP
 .B repair
 Optional command object run after an ordinary analysis or check failure while
 the job has automatic repair attempts left. Its standard input contains the
-triggering execution's captured standard output immediately followed by its
-captured standard error.
+failed check command's captured standard output followed by standard error,
+or each ordinary analysis finding's captured output in command order.
 It runs in the job's private checkout and must exit successfully with a clean
 tracked tree and a new descendant commit at detached HEAD.
 While it runs the job is
@@ -506,6 +514,62 @@ wake hooks have a 30-second limit.
 On timeout, Telete terminates the command's process group and records failure.
 .PP
 Programs, arguments, and environment values cannot contain NUL.
+.SH PATH-SCOPED CI
+For
+.BR analyze ,
+.BR check ,
+and
+.BR batch.check ,
+add a nonempty
+.B inputs
+array to a command to select it when any listed pattern matches a changed path.
+A command without inputs runs for every candidate. These stages also accept a
+nonempty ordered array of command objects. Give each array entry an
+.B id
+that is unique within the stage. A command runs once for the selection even
+when several of its patterns match.
+.PP
+This example gives a shared analyzer both Swift and Go inputs and uses separate
+checks for the frontend and backend.
+.PP
+.nf
+  "analyze": {
+    "program": "ci/analyze.sh",
+    "inputs": ["frontend/**/*.swift", "backend/**/*.go"]
+  },
+  "check": [
+    {"id": "frontend", "program": "frontend/ci.sh",
+     "inputs": ["frontend/**/*.swift"]},
+    {"id": "backend", "program": "backend/ci.sh",
+     "inputs": ["backend/**/*.go"]}
+  ]
+.fi
+.PP
+Input patterns use normalized repository-relative, case-sensitive Git paths.
+A trailing slash selects paths under that directory.
+.B *
+matches zero or more bytes within one component, and a component of
+.B **
+matches zero or more components. A path without wildcards or a trailing slash
+matches that exact path. Selection uses committed tree changes, including
+deletions, mode changes, and both paths of a rename.
+.PP
+Individual CI compares the effective commit with a base frozen at submission.
+The default is the merge base with the primary branch. Telete uses the enabled
+integration branch, origin/HEAD, local main, or local master, in that order.
+When none is available, it uses the submitted commit's first parent, or the
+empty tree for a root commit. Set
+.B change_base
+to a branch, tag, or commit to choose the comparison revision explicitly.
+For example, choose main to include multiple commits on a branch based on main.
+The selected revision must have a unique merge base with the submitted commit.
+.PP
+Individual selection includes automatic fix changes. After a repair, Telete
+checks the accepted source with the preceding check selection and any newly
+matched commands. Combined checks compare their candidate with the recorded
+release base. A stage with no matching commands reports
+.B skipped
+and advances to the next configured stage.
 .SH QUEUE MODES
 Omit
 .B queue
@@ -652,12 +716,13 @@ Telete retains the bootstrap base at refs/telete/jobs/base-JOB until cleanup.
 With
 .BR batch.check ,
 the first member runs preliminary analysis and check without changing tracked
-source. The first passing check or ordinary analysis or check failure freezes
-membership. Other members proceed directly to the shared release; composition
-uses the submitted commits and the combined candidate receives any repairs.
+source. The first passing check, skipped check, or ordinary analysis or check
+failure freezes membership. Other members proceed directly to the shared
+release. Composition uses the submitted commits, and the combined candidate
+receives any repairs.
 Without a batch check, each member runs its own selected fixes, analysis,
-repair, and check. The first passing check freezes membership and the release
-waits for the remaining members to finish their CI.
+repair, and check. The first passing or skipped check freezes membership and
+the release waits for the remaining members to finish their CI.
 .PP
 Telete closes the group over compatible requests already admitted.
 Compatibility requires the same target, composition, merge repair, batch check,
@@ -709,13 +774,17 @@ and runs the configured
 .B batch.check
 at stage
 .B release_check
-on that exact source. After an ordinary check failure, an optional
+on that exact source. Telete selects scoped commands by comparing the candidate
+with the recorded release base, either the last successful deployment for the
+target or the bootstrap base. A new composition gets a fresh selection.
+After an ordinary check failure, an optional
 .B batch.repair
 command receives the check's captured stdout followed by stderr and runs at
 stage
 .BR release_repair .
 It must leave a new descendant commit at clean detached HEAD. Telete retains
-it as the candidate and checks it again.
+it as the candidate and checks it again with the preceding selection and any
+newly matched commands.
 .B batch.max_auto_repairs
 is a nonnegative integer, default 1, frozen at submission. Zero disables
 combined repair. Each recorded repair uses one attempt for that composition.
@@ -765,8 +834,11 @@ composition and preparation, integration when enabled, and deployment when
 selected.
 With batching selected, see BATCHED DEPLOYMENTS for the preliminary and shared
 stages.
-A configured command stage succeeds only when its command exits with status 0
-without a timeout, signal, start error, or output collection error.
+A configured command stage succeeds when every selected command exits with
+status 0 without a timeout, signal, start error, or output collection error.
+A scoped stage with an empty selection records a skipped outcome. Detailed
+status shows the comparison base, selected commands, and their results while
+the job record is live. After cleanup, a compact completion marker remains.
 An ordinary nonzero analysis exit or an ordinary check failure with analysis
 or repair selected triggers repair.
 Without an available automatic repair, the job enters
@@ -816,6 +888,9 @@ The context includes:
 .BR id ", " job_id ", " stage
 The execution identity, job identity, and stage name.
 .TP
+.B command_id
+The configured command ID for an entry from a stage array.
+.TP
 .B checkout
 The absolute private checkout path.
 .TP
@@ -842,8 +917,12 @@ preparation and deployment. The release ID identifies the frozen batch.
 Release commands use their own selected source.commit.
 .TP
 .B inputs.analysis
-Present when analysis is selected. Null during analysis; its retained output
-directory in later commands, including after agent repair.
+For single-command analysis, null during analysis. Its retained output directory
+is available in later commands, including after agent repair.
+.TP
+.B inputs.analysis_outputs
+For an analysis array, a map from completed command IDs to their retained output
+directories.
 .TP
 .B inputs.fix
 Present when fixes are selected. Null during fixes; the completed fix command's

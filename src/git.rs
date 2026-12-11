@@ -1,5 +1,6 @@
 //! Committed-source selection and temporary private worktrees.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -88,6 +89,107 @@ pub(crate) fn branch_tip(_paths: &Paths, repo: &Path, branch: &str) -> Result<Co
         .and_then(|reference| reference.peel_to_commit())
         .with_context(|| format!("cannot resolve local branch {branch}"))?;
     commit_id(commit.id())
+}
+
+pub(crate) fn change_base(
+    repo: &Path,
+    explicit: Option<&str>,
+    integration_branch: Option<&str>,
+    submitted: &CommitId,
+) -> Result<Option<CommitId>> {
+    let repository = open(repo)?;
+    let submitted = repository.find_commit(oid(submitted)?)?;
+    let primary = if let Some(revision) = explicit {
+        let commit = repository
+            .revparse_single(revision)
+            .and_then(|object| object.peel_to_commit())
+            .with_context(|| format!("resolve change_base {revision} to a commit"))?;
+        Some((revision.to_owned(), commit.id()))
+    } else if let Some(branch) = integration_branch {
+        let reference = local_branch(branch)?;
+        let commit = repository
+            .find_reference(&reference)
+            .and_then(|reference| reference.peel_to_commit())
+            .with_context(|| format!("resolve integration branch {branch} for CI inputs"))?;
+        Some((reference, commit.id()))
+    } else {
+        primary_branch(&repository)?
+    };
+    if let Some((reference, primary)) = primary {
+        let bases = repository
+            .merge_bases(primary, submitted.id())
+            .with_context(|| {
+                format!(
+                    "find a Git merge base between {reference} and {} for CI inputs",
+                    submitted.id()
+                )
+            })?;
+        let [base] = &*bases else {
+            bail!(
+                "{reference} and {} have no unique merge base for CI inputs",
+                submitted.id()
+            );
+        };
+        return Ok(Some(commit_id(*base)?));
+    }
+    if submitted.parent_count() == 0 {
+        return Ok(None);
+    }
+    let parent = submitted
+        .parent(0)
+        .context("find the submitted commit's first parent for CI inputs")?;
+    Ok(Some(commit_id(parent.id())?))
+}
+
+fn primary_branch(repository: &git2::Repository) -> Result<Option<(String, git2::Oid)>> {
+    for name in [
+        "refs/remotes/origin/HEAD",
+        "refs/heads/main",
+        "refs/heads/master",
+    ] {
+        let reference = match repository.find_reference(name) {
+            Ok(reference) => reference,
+            Err(error) if error.code() == git2::ErrorCode::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("read {name} for CI inputs")),
+        };
+        let commit = match reference.peel_to_commit() {
+            Ok(commit) => commit,
+            Err(error)
+                if error.code() == git2::ErrorCode::NotFound
+                    && reference.symbolic_target_bytes().is_some() =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("resolve {name} for CI inputs"));
+            }
+        };
+        return Ok(Some((name.into(), commit.id())));
+    }
+    Ok(None)
+}
+
+pub(crate) fn changed_paths(
+    repo: &Path,
+    base: Option<&CommitId>,
+    candidate: &CommitId,
+) -> Result<Vec<Vec<u8>>> {
+    let repository = open(repo)?;
+    let base = base
+        .map(|commit| -> Result<_> { Ok(repository.find_commit(oid(commit)?)?.tree()?) })
+        .transpose()
+        .context("read the CI input base tree")?;
+    let candidate = repository.find_commit(oid(candidate)?)?.tree()?;
+    let difference = repository.diff_tree_to_tree(base.as_ref(), Some(&candidate), None)?;
+    // A tree diff represents renames as additions and deletions. Keeping both
+    // paths also covers a transition between a file and a directory.
+    let paths = difference
+        .deltas()
+        .flat_map(|delta| [delta.old_file().path_bytes(), delta.new_file().path_bytes()])
+        .flatten()
+        .map(<[u8]>::to_vec)
+        .collect::<BTreeSet<_>>();
+    Ok(paths.into_iter().collect())
 }
 
 fn linked_worktrees(repo: &git2::Repository) -> Result<Vec<(PathBuf, git2::Worktree)>> {
@@ -1216,6 +1318,83 @@ pub(crate) fn retain_release<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_ci_selects_the_remote_primary_branch_and_explicit_overrides() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("repository");
+        let repo = crate::test_support::init(&path)?;
+        fs::write(path.join("source"), "original")?;
+        let main = crate::test_support::record(&repo, &["source"], "main")?;
+        fs::write(path.join("source"), "submitted")?;
+        let submitted = crate::test_support::record(&repo, &["source"], "tip")?;
+        repo.find_reference("refs/heads/main")?
+            .set_target(main, "fixture main")?;
+        repo.reference(
+            "refs/remotes/origin/trunk",
+            submitted,
+            false,
+            "fixture trunk",
+        )?;
+        repo.reference_symbolic(
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+            false,
+            "fixture remote HEAD",
+        )?;
+
+        let submitted = commit_id(submitted)?;
+        let main = commit_id(main)?;
+        assert_eq!(
+            change_base(&path, None, None, &submitted)?,
+            Some(submitted.clone())
+        );
+        assert_eq!(
+            change_base(&path, None, Some("main"), &submitted)?,
+            Some(main.clone())
+        );
+        assert_eq!(
+            change_base(&path, Some("refs/heads/main"), None, &submitted)?,
+            Some(main.clone())
+        );
+        repo.find_reference("refs/remotes/origin/trunk")?.delete()?;
+        assert_eq!(change_base(&path, None, None, &submitted)?, Some(main));
+        assert!(changed_paths(&path, Some(&submitted), &submitted)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_ci_sees_renamed_paths_and_committed_mode_changes() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("repository");
+        let repo = crate::test_support::init(&path)?;
+        for file in ["old", "script", "unchanged"] {
+            fs::write(path.join(file), file)?;
+        }
+        let base = commit_id(crate::test_support::record(
+            &repo,
+            &["old", "script", "unchanged"],
+            "base",
+        )?)?;
+        fs::rename(path.join("old"), path.join("new"))?;
+        fs::set_permissions(path.join("script"), fs::Permissions::from_mode(0o755))?;
+        let mut index = repo.index()?;
+        index.remove_path(Path::new("old"))?;
+        index.write()?;
+        let candidate = commit_id(crate::test_support::record(
+            &repo,
+            &["new", "script"],
+            "rename and mode change",
+        )?)?;
+        repo.config()?.set_bool("core.filemode", false)?;
+        assert_eq!(
+            changed_paths(&path, Some(&base), &candidate)?,
+            [b"new".to_vec(), b"old".to_vec(), b"script".to_vec()]
+        );
+        Ok(())
+    }
 
     #[test]
     fn amendment_preserves_signed_merge_source_metadata_and_raw_message() -> Result<()> {

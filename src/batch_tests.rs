@@ -13,7 +13,7 @@ fn batch_python(body: &str, env: Vec<(&str, PathBuf)>) -> crate::workflow::Workf
 }
 
 fn batch_workflow(project: &mut ProjectConfig, base: &CommitId) {
-    project.workflow.check = batch_python(
+    *project.workflow.check.single_mut() = batch_python(
         "import json,os; c=json.load(open(os.environ['TELETE_CONTEXT'])); open(os.environ['CHECKED'],'a').write(json.dumps({'job_id':c['job_id'],'commit':c['source']['commit']})+'\\n')",
         vec![("CHECKED", project.state.join("checked.jsonl"))],
     );
@@ -100,17 +100,21 @@ fn batch_contains(repo: &Path, source: &CommitId, ancestor: &CommitId) -> Result
 fn release_batch_freezes_after_preliminary_ci_and_repairs_the_combined_tree_once() -> Result<()> {
     let (_temporary, mut project, base) = fixture()?;
     batch_workflow(&mut project, &base);
-    project.workflow.analyze = Some(batch_python(
-        "import pathlib,sys; sys.exit(1 if pathlib.Path('change-a.txt').exists() else 0)",
-        vec![],
-    ));
+    project.workflow.analyze = Some(
+        batch_python(
+            "import pathlib,sys; sys.exit(1 if pathlib.Path('change-a.txt').exists() else 0)",
+            vec![],
+        )
+        .into(),
+    );
     project.workflow.repair = Some(batch_python(
         "raise AssertionError('preliminary CI must not repair a member')",
         vec![],
     ));
     let batch = project.workflow.batch.as_mut().context("batch")?;
-    batch.check = Some(batch_python(
-        r"
+    batch.check = Some(
+        batch_python(
+            r"
 import json, os, pathlib, sys
 context = json.load(open(os.environ['TELETE_CONTEXT']))
 assert context['stage'] == 'release_check'
@@ -122,8 +126,10 @@ if pathlib.Path('change-a.txt').exists() and pathlib.Path('change-b.txt').exists
         sys.stderr.write('stderr')
         sys.exit(1)
 ",
-        vec![("CANDIDATES", project.state.join("candidates.jsonl"))],
-    ));
+            vec![("CANDIDATES", project.state.join("candidates.jsonl"))],
+        )
+        .into(),
+    );
     batch.repair = Some(fixture_command(
         "repair",
         [
@@ -197,8 +203,9 @@ fn combined_release_repair_rechecks_until_success_or_its_own_limit() -> Result<(
         project.workflow.max_auto_repairs = 0;
         let batch = project.workflow.batch.as_mut().context("batch")?;
         batch.max_auto_repairs = limit;
-        batch.check = Some(batch_python(
-            r"
+        batch.check = Some(
+            batch_python(
+                r"
 import json, os, pathlib, sys
 context = json.load(open(os.environ['TELETE_CONTEXT']))
 candidates = pathlib.Path(os.environ['CANDIDATES'])
@@ -209,8 +216,10 @@ if len(candidates.read_text().splitlines()) < 3:
     sys.stderr.write('stderr')
     sys.exit(1)
 ",
-            vec![("CANDIDATES", project.state.join("candidates.jsonl"))],
-        ));
+                vec![("CANDIDATES", project.state.join("candidates.jsonl"))],
+            )
+            .into(),
+        );
         let attempts = project.state.join("attempts");
         batch.repair = Some(fixture_command(
             "repair",
@@ -522,7 +531,7 @@ fn release_batch_waits_for_member_repairs_while_unrelated_ci_runs() -> Result<()
     project.workflow.analyze = Some(batch_python(
         "import json,os,pathlib,sys; c=json.load(open(os.environ['TELETE_CONTEXT'])); open(os.environ['ANALYZED'],'a').write(c['job_id']+'\\n'); sys.exit(1 if pathlib.Path('needs-repair').exists() else 0)",
         vec![("ANALYZED", project.state.join("analyzed"))],
-    ));
+    ).into());
     let a = batch_branch(&project, &base, "change-a")?;
     batch_branch(&project, &base, "change-b")?;
     fs::write(project.repo.join("needs-repair"), "findings\n")?;
@@ -599,7 +608,7 @@ fn release_batch_retains_a_members_failed_check_until_a_newer_workflow_finishes(
     let a = batch_branch(&project, &base, "change-a")?;
     let b = batch_branch(&project, &base, "change-b")?;
     let (paths, first) = enqueue(&project, &a.0)?;
-    project.workflow.check = crate::workflow::WorkflowCommand {
+    *project.workflow.check.single_mut() = crate::workflow::WorkflowCommand {
         program: "/bin/sh".into(),
         args: vec![
             "-c".into(),
@@ -638,8 +647,8 @@ fn release_batch_retains_a_members_failed_check_until_a_newer_workflow_finishes(
     project.workflow.batch = None;
     project.workflow.prepare = None;
     project.workflow.deploy = None;
-    project.workflow.check.program = "/usr/bin/true".into();
-    project.workflow.check.args.clear();
+    project.workflow.check.single_mut().program = "/usr/bin/true".into();
+    project.workflow.check.single_mut().args.clear();
     let (_, unrelated) = enqueue(&project, &base.0)?;
     assert_eq!(batch_finish(&paths, &unrelated)?["phase"], "succeeded");
     assert!(!paths.job(&first).exists());
@@ -961,10 +970,13 @@ fn release_batch_records_a_successful_deployment_even_when_cancelled_during_the_
 fn release_batch_can_be_cancelled_from_a_member_before_its_candidate_check() -> Result<()> {
     let (_temporary, mut project, base) = fixture()?;
     batch_workflow(&mut project, &base);
-    project.workflow.batch.as_mut().context("batch")?.check = Some(batch_python(
-        "import os,pathlib; pathlib.Path(os.environ['CANDIDATE_CHECK']).touch()",
-        vec![("CANDIDATE_CHECK", project.state.join("candidate-check"))],
-    ));
+    project.workflow.batch.as_mut().context("batch")?.check = Some(
+        batch_python(
+            "import os,pathlib; pathlib.Path(os.environ['CANDIDATE_CHECK']).touch()",
+            vec![("CANDIDATE_CHECK", project.state.join("candidate-check"))],
+        )
+        .into(),
+    );
     let a = batch_branch(&project, &base, "change-a")?;
     let b = batch_branch(&project, &base, "change-b")?;
     let (paths, first) = enqueue(&project, &a.0)?;
@@ -986,16 +998,19 @@ fn release_batch_recovers_a_candidate_repair_without_launching_it_again() -> Res
     let (_temporary, mut project, base) = fixture()?;
     batch_workflow(&mut project, &base);
     let batch = project.workflow.batch.as_mut().context("batch")?;
-    batch.check = Some(batch_python(
-        r"
+    batch.check = Some(
+        batch_python(
+            r"
 import pathlib, sys
 if pathlib.Path('payload.txt').read_text() != 'done\n':
     sys.stdout.write('stdout')
     sys.stderr.write('stderr')
     sys.exit(1)
 ",
-        vec![],
-    ));
+            vec![],
+        )
+        .into(),
+    );
     batch.repair = Some(fixture_command(
         "repair",
         [
@@ -1079,8 +1094,9 @@ fn release_batch_rechecks_the_candidate_after_the_destination_moves() -> Result<
         ..Default::default()
     });
     let batch = project.workflow.batch.as_mut().context("batch")?;
-    batch.check = Some(batch_python(
-        r"
+    batch.check = Some(
+        batch_python(
+            r"
 import json, os, pathlib, sys
 context = json.load(open(os.environ['TELETE_CONTEXT']))
 with open(os.environ['CANDIDATE_LOG'], 'a') as log:
@@ -1090,8 +1106,10 @@ if pathlib.Path('payload.txt').read_text() != 'done\n':
     sys.stderr.write('stderr')
     sys.exit(1)
 ",
-        vec![("CANDIDATE_LOG", project.state.join("candidate-log"))],
-    ));
+            vec![("CANDIDATE_LOG", project.state.join("candidate-log"))],
+        )
+        .into(),
+    );
     let attempts = project.state.join("attempts");
     batch.repair = Some(fixture_command(
         "repair",

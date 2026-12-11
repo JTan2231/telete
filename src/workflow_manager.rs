@@ -1,12 +1,182 @@
 //! Current command selection and reconciliation; recovery never launches work.
 
 use super::{Context, Job, Phase, Result, StageRun, Worker, bail, ensure, fs, json, store};
-use crate::{broker, invocation, process::CommandSpec};
-use store::RepairUnavailable;
+use crate::{broker, git, invocation, process::CommandSpec, workflow::WorkflowCommand};
+use store::{RepairUnavailable, SelectedCommand, StageAttempt, StageOutcome};
+
+fn ordinary_failure(run: &StageRun) -> bool {
+    run.result
+        .exit_code
+        .is_some_and(|code| code != 0 && run.result.exited_with(&[code]))
+}
+
+fn selected_command<'a>(
+    job: &'a Job,
+    stage: &str,
+) -> Result<(&'a WorkflowCommand, Option<&'a str>)> {
+    if let Some(commands) = job.workflow.stage_commands(stage)
+        && !commands.is_legacy()
+    {
+        let attempt = job
+            .stage_attempt(stage)
+            .context("workflow has no stage attempt")?;
+        ensure!(
+            attempt.outcome.is_none()
+                && attempt.first_run.checked_add(attempt.settled) == Some(job.runs.len())
+                && attempt.commit == *job.execution_commit(),
+            "workflow attempt does not match its source and run position"
+        );
+        let selected = attempt
+            .selected
+            .get(attempt.settled)
+            .context("no pending stage command")?;
+        let (command, id) = commands
+            .entry(selected.index)
+            .context("unknown stage command")?;
+        ensure!(id == selected.id.as_deref(), "stage command ID changed");
+        return Ok((command, id));
+    }
+    Ok((job.workflow.command(stage)?, None))
+}
+
+fn repair_diagnostics(job: &Job, stage: &str) -> Result<String> {
+    let failed = job
+        .runs
+        .last()
+        .context("repair has no triggering failure")?;
+    let matches_stage = match stage {
+        "merge_repair" => failed.stage == "compose",
+        "release_repair" => {
+            failed.stage == "release_check" && failed.commit == *job.execution_commit()
+        }
+        _ => {
+            matches!(failed.stage.as_str(), "analyze" | "check")
+                && failed.commit == *job.effective_commit()
+        }
+    };
+    ensure!(matches_stage, "repair does not match the failed stage");
+    if stage == "repair"
+        && failed.stage == "analyze"
+        && let Some(attempt) = job.stage_attempt("analyze")
+    {
+        let runs = attempt
+            .runs(&job.runs)
+            .context("analysis attempt has no runs")?;
+        ensure!(
+            attempt.outcome == Some(StageOutcome::Failed)
+                && attempt.first_run.checked_add(attempt.settled) == Some(job.runs.len())
+                && runs
+                    .iter()
+                    .all(|run| run.stage == "analyze" && run.commit == attempt.commit)
+                && runs.iter().any(ordinary_failure),
+            "repair does not match the failed analysis attempt"
+        );
+        Ok(runs
+            .iter()
+            .filter(|run| ordinary_failure(run))
+            .map(|run| run.result.diagnostics())
+            .collect::<String>())
+    } else {
+        ensure!(!failed.result.success(), "repair has no triggering failure");
+        Ok(failed.result.diagnostics())
+    }
+}
 
 impl Worker<'_> {
+    fn plan_stage(&self, job: &mut Job, stage: &str) -> Result<bool> {
+        let Some(commands) = job
+            .workflow
+            .stage_commands(stage)
+            .filter(|commands| !commands.is_legacy())
+        else {
+            return Ok(true);
+        };
+        let previous = job.stage_attempt(stage);
+        if let Some(attempt) = previous {
+            match attempt.outcome {
+                None => return Ok(true),
+                Some(StageOutcome::Succeeded | StageOutcome::Skipped) => {
+                    ensure!(
+                        job.operation.is_none() && attempt.commit == *job.execution_commit(),
+                        "settled stage attempt does not match its source"
+                    );
+                    self.advance_workflow(job, stage)?;
+                    return Ok(false);
+                }
+                Some(StageOutcome::Failed) => {}
+            }
+        }
+        ensure!(
+            job.operation.is_none(),
+            "admitted command has no stage attempt"
+        );
+        let commit = job.execution_commit().clone();
+        let base = if stage == "release_check" {
+            Some(
+                job.batch
+                    .as_ref()
+                    .context("release has no base")?
+                    .base
+                    .clone(),
+            )
+        } else {
+            job.change_base.clone()
+        };
+        let changes = commands
+            .has_inputs()
+            .then(|| git::changed_paths(&self.config.common_git_dir, base.as_ref(), &commit))
+            .transpose()?;
+        let mut selected = commands.selected(changes.as_deref().unwrap_or_default());
+        if matches!(stage, "check" | "release_check") {
+            if let Some(previous) = previous {
+                selected.extend(previous.selected.iter().map(|command| command.index));
+            } else if stage == "check"
+                && let Some(recheck) = &job.recheck
+            {
+                selected.extend(&recheck.selected_checks);
+            }
+            selected.sort_unstable();
+            selected.dedup();
+        }
+        let selected = selected
+            .into_iter()
+            .map(|index| {
+                let (_, id) = commands
+                    .entry(index)
+                    .context("unknown selected stage command")?;
+                Ok(SelectedCommand {
+                    index,
+                    id: id.map(str::to_owned),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let skipped = selected.is_empty();
+        if skipped {
+            git::unchanged(self.paths, &self.worktree(job), &commit)?;
+        }
+        job.stage_attempts.retain(|attempt| attempt.stage != stage);
+        job.stage_attempts.push(StageAttempt {
+            stage: stage.into(),
+            base,
+            commit,
+            selected,
+            first_run: job.runs.len(),
+            settled: 0,
+            outcome: skipped.then_some(StageOutcome::Skipped),
+        });
+        self.store.save(job)?;
+        if job.cancel_requested {
+            self.cancel_before_command(job)?;
+            return Ok(false);
+        }
+        if skipped {
+            self.advance_workflow(job, stage)?;
+        }
+        Ok(!skipped)
+    }
+
     fn workflow_command(&self, job: &Job, stage: &str, operation: &str) -> Result<CommandSpec> {
-        let selected = job.workflow.command(stage)?;
+        let (selected, id) = selected_command(job, stage)?;
         let preparation = job
             .runs
             .iter()
@@ -32,7 +202,26 @@ impl Worker<'_> {
             .and_then(|run| run.command.context.as_ref())
             .map(|context| context.value["outputs"]["directory"].clone());
         let mut inputs = json!({"preparation":preparation});
-        if job.workflow.analyze.is_some() {
+        if job
+            .workflow
+            .analyze
+            .as_ref()
+            .is_some_and(crate::workflow::StageCommands::is_list)
+        {
+            let outputs = job
+                .runs
+                .iter()
+                .filter(|run| run.stage == "analyze")
+                .filter_map(|run| {
+                    let context = &run.command.context.as_ref()?.value;
+                    Some((
+                        context["command_id"].as_str()?.to_owned(),
+                        context["outputs"]["directory"].clone(),
+                    ))
+                })
+                .collect::<serde_json::Map<_, _>>();
+            inputs["analysis_outputs"] = serde_json::Value::Object(outputs);
+        } else if job.workflow.analyze.is_some() {
             inputs["analysis"] = json!(analysis);
         }
         if job.workflow.fix.is_some() {
@@ -49,37 +238,16 @@ impl Worker<'_> {
                 .context("merge repair has no conflict")?;
             inputs["merge"] = json!(conflict);
         }
-        let stdin = if matches!(stage, "repair" | "merge_repair" | "release_repair") {
-            let failed = job
-                .runs
-                .last()
-                .context("repair has no triggering failure")?;
-            let matches_stage = match stage {
-                "merge_repair" => failed.stage == "compose",
-                "release_repair" => {
-                    failed.stage == "release_check" && failed.commit == *job.execution_commit()
-                }
-                _ => {
-                    matches!(failed.stage.as_str(), "analyze" | "check")
-                        && failed.commit == *job.effective_commit()
-                }
-            };
-            ensure!(
-                matches_stage && !failed.result.success(),
-                "repair does not match the failed stage"
-            );
-            Some(failed.result.diagnostics())
-        } else {
-            None
-        };
-        let output = self.paths.job(&job.id.0).join("outputs").join(operation);
-        crate::invocation::bind(
+        let stdin = matches!(stage, "repair" | "merge_repair" | "release_repair")
+            .then(|| repair_diagnostics(job, stage))
+            .transpose()?;
+        invocation::bind(
             self.paths,
             job,
             operation,
             stage,
+            id,
             &inputs,
-            &json!({"directory":output}),
             CommandSpec {
                 program: selected.program(&self.worktree(job)),
                 args: selected.args.clone(),
@@ -157,26 +325,6 @@ impl Worker<'_> {
     }
 
     pub(super) fn workflow_stage(&self, job: &mut Job, stage: &str) -> Result<()> {
-        if (stage == "analyze" && job.analyzed_commit.is_none())
-            || (stage == "check"
-                && !job.workflow.combined_release()
-                && job.workflow.repair.is_some()
-                && job.resulting_commit.is_none())
-        {
-            let commit = job.effective_commit().clone();
-            crate::git::advance(
-                self.paths,
-                &self.config.common_git_dir,
-                &crate::git::result_ref(&job.id.0)?,
-                None,
-                &commit,
-            )?;
-            job.resulting_commit = Some(commit.clone());
-            if stage == "analyze" {
-                job.analyzed_commit = Some(commit);
-            }
-            self.store.save(job)?;
-        }
         if stage == "repair" && job.operation.is_none() {
             crate::git::ensure_detached(self.paths, &self.worktree(job))?;
         }
@@ -193,16 +341,35 @@ impl Worker<'_> {
         }
         if !matches!(stage, "fix" | "analyze" | "check" | "repair") {
             ensure!(
-                (job.workflow.combined_release() && job.batch.is_some())
-                    || job
-                        .runs
-                        .iter()
-                        .any(|run| run.stage == "check" && run.result.success()),
+                (job.workflow.combined_release() && job.batch.is_some()) || job.has_passing_check(),
                 "workflow has no successful check"
             );
         }
         if matches!(stage, "prepare" | "deploy") {
             Self::confirm_release_check(job)?;
+        }
+        if !self.plan_stage(job, stage)? {
+            return Ok(());
+        }
+        if (stage == "analyze" && job.analyzed_commit.is_none())
+            || (stage == "check"
+                && !job.workflow.combined_release()
+                && (job.workflow.analyze.is_some() || job.workflow.repair.is_some())
+                && job.resulting_commit.is_none())
+        {
+            let commit = job.effective_commit().clone();
+            git::advance(
+                self.paths,
+                &self.config.common_git_dir,
+                &git::result_ref(&job.id.0)?,
+                None,
+                &commit,
+            )?;
+            job.resulting_commit = Some(commit.clone());
+            if stage == "analyze" {
+                job.analyzed_commit = Some(commit);
+            }
+            self.store.save(job)?;
         }
         let operation = job.next_stage_operation(stage);
         let result_path = self.directory(job)?.join(format!("{operation}.json"));
@@ -219,7 +386,7 @@ impl Worker<'_> {
                 job.operation.is_none(),
                 "admitted command request is missing"
             );
-            let selected = job.workflow.command(stage)?;
+            let (selected, _) = selected_command(job, stage)?;
             // A missing absolute executable is a recorded start failure. A
             // relative path must also remain inside its source checkout.
             if !selected.program.is_absolute() && command.program.exists() {
@@ -259,15 +426,8 @@ impl Worker<'_> {
         let success = run.result.success();
         let combined_check = job.workflow.combined_release()
             && matches!(stage, "analyze" | "check" | "release_check");
-        let ordinary_failure = run
-            .result
-            .exit_code
-            .is_some_and(|code| code != 0 && run.result.exited_with(&[code]));
-        let repairable = (stage == "analyze"
-            || (stage == "check"
-                && job.recheck.is_none()
-                && (job.workflow.analyze.is_some() || job.workflow.repair.is_some())))
-            && ordinary_failure;
+        let planned = job.stage_attempt(stage).is_some();
+        let ordinary = ordinary_failure(&run);
         store::atomic_bytes(
             &self.directory(job)?.join(format!("{}.log", run.operation)),
             run.result.diagnostics().as_bytes(),
@@ -294,24 +454,38 @@ impl Worker<'_> {
             if success {
                 self.retain_composition(job, &run)?;
             }
-        } else if job.workflow.fix.is_some()
-            || job.workflow.analyze.is_some()
-            || job.workflow.repair.is_some()
-            || job.workflow.batch.is_some()
-            || job.workflow.integration().is_some()
-        {
-            crate::git::unchanged(self.paths, &self.worktree(job), job.execution_commit())?;
-            if combined_check {
-                crate::git::ensure_detached(self.paths, &self.worktree(job))?;
+        } else if let Err(error) = self.verify_stage_source(job, planned, combined_check) {
+            if planned {
+                job.runs.push(run);
+                Self::settle_stage_command(job, stage, false, false)?;
             }
+            return Err(error);
         }
         job.runs.push(run);
         job.cancel_requested = self.store.job(&job.id.0)?.cancel_requested;
+        let Some((success, ordinary)) = Self::settle_stage_command(job, stage, success, ordinary)?
+        else {
+            return if job.cancel_requested {
+                self.cancel_before_command(job)
+            } else {
+                self.store.save(job)
+            };
+        };
+        // A finished selection survives interruption while the next stage is
+        // being set up, including when integration changes the private checkout.
+        if planned && success && !job.cancel_requested {
+            self.store.save(job)?;
+        }
+        let repairable = (stage == "analyze"
+            || (stage == "check"
+                && job.recheck.is_none()
+                && (job.workflow.analyze.is_some() || job.workflow.repair.is_some())))
+            && ordinary;
         if combined_check {
-            return self.complete_combined_check(job, stage, success, ordinary_failure);
+            return self.complete_combined_check(job, stage, success, ordinary);
         }
         if stage == "compose"
-            && ordinary_failure
+            && ordinary
             && !job.cancel_requested
             && job.workflow.command("merge_repair").is_ok()
             && let Some(conflict) = self.merge_conflict(job)?
@@ -350,6 +524,63 @@ impl Worker<'_> {
             );
         }
         self.advance_workflow(job, stage)
+    }
+
+    fn verify_stage_source(&self, job: &Job, planned: bool, combined_check: bool) -> Result<()> {
+        let workflow = &job.workflow;
+        if planned
+            || workflow.fix.is_some()
+            || workflow.analyze.is_some()
+            || workflow.repair.is_some()
+            || workflow.batch.is_some()
+            || workflow.integration().is_some()
+        {
+            let checkout = self.worktree(job);
+            git::unchanged(self.paths, &checkout, job.execution_commit())?;
+            if combined_check {
+                git::ensure_detached(self.paths, &checkout)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn settle_stage_command(
+        job: &mut Job,
+        stage: &str,
+        success: bool,
+        ordinary: bool,
+    ) -> Result<Option<(bool, bool)>> {
+        if job.stage_attempt(stage).is_none() {
+            return Ok(Some((success, ordinary)));
+        }
+        let attempt = job
+            .stage_attempts
+            .last_mut()
+            .context("stage attempt disappeared")?;
+        ensure!(
+            attempt.stage == stage && attempt.outcome.is_none(),
+            "stage attempt is not active"
+        );
+        attempt.settled += 1;
+        let can_continue = success || (stage == "analyze" && ordinary);
+        if can_continue && attempt.settled < attempt.selected.len() {
+            return Ok(None);
+        }
+        let (success, ordinary) = if stage == "analyze" && can_continue {
+            let runs = attempt
+                .runs(&job.runs)
+                .context("analysis attempt has no runs")?;
+            let findings = runs.iter().any(ordinary_failure);
+            (!findings, findings)
+        } else {
+            (success, ordinary)
+        };
+        attempt.outcome = Some(if success {
+            StageOutcome::Succeeded
+        } else {
+            StageOutcome::Failed
+        });
+        Ok(Some((success, ordinary)))
     }
 
     fn complete_combined_check(
