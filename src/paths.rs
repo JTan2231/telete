@@ -136,6 +136,8 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
 #[derive(Debug)]
 pub(crate) struct FileLock {
     file: File,
+    #[cfg(test)]
+    inherited: std::cell::Cell<bool>,
 }
 
 impl FileLock {
@@ -152,6 +154,8 @@ impl FileLock {
         use std::os::unix::process::CommandExt;
 
         let file = self.file.try_clone()?;
+        #[cfg(test)]
+        self.inherited.set(true);
         // SAFETY: the closure owns the descriptor and calls only the
         // async-signal-safe fcntl operation before exec.
         unsafe {
@@ -160,6 +164,17 @@ impl FileLock {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // An unrelated child can briefly hold a CLOEXEC descriptor before
+        // exec. Release the fixture lock immediately unless a handoff owns it.
+        if !self.inherited.get() {
+            let _ = FileExt::unlock(&self.file);
+        }
     }
 }
 
@@ -185,6 +200,11 @@ fn optional_lock(result: Result<FileLock>) -> Result<Option<FileLock>> {
     }
 }
 
+#[cfg(test)]
+// Other test threads can launch children while these locks are held.
+pub(crate) use lock_cloexec as lock;
+
+#[cfg(not(test))]
 pub(crate) fn lock(path: &Path, blocking: bool) -> Result<FileLock> {
     let owner = lock_cloexec(path, blocking)?;
     // Retain process ownership through child execution. Closing the parent's
@@ -215,50 +235,46 @@ pub(crate) fn lock_cloexec(path: &Path, blocking: bool) -> Result<FileLock> {
         file.try_lock_exclusive()
             .with_context(|| format!("operation already owned: {}", path.display()))?;
     }
-    Ok(FileLock { file })
+    Ok(FileLock {
+        file,
+        #[cfg(test)]
+        inherited: std::cell::Cell::new(false),
+    })
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     include!("local_path_tests.rs");
 
     #[test]
-    fn child_retains_lock_after_parent_descriptor_closes() {
-        let directory = tempfile::tempdir().unwrap();
-        let private = directory.path().join("private");
-        ensure_private(&private).unwrap();
-        let path = private.join("owner.lock");
-        let owner = lock(&path, false).unwrap();
-        let mut child = Command::new("/bin/sleep").arg("1").spawn().unwrap();
-        drop(owner);
-        assert!(lock(&path, false).is_err());
-        assert!(child.wait().unwrap().success());
-        assert!(lock(&path, false).is_ok());
-    }
+    fn selected_child_inherits_lock_without_leaking_to_sibling() -> Result<()> {
+        fn gated_command() -> Command {
+            let mut command = Command::new("/bin/cat");
+            command.stdin(Stdio::piped()).stdout(Stdio::null());
+            command
+        }
 
-    #[test]
-    fn selected_child_inherits_lock_without_leaking_to_sibling() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_support::tempdir()?;
         let path = directory.path().join("private/owner.lock");
-        let owner = lock_cloexec(&path, false).unwrap();
-        let mut executor = Command::new("/bin/sleep");
-        executor.arg("10");
-        owner.inherit_in_child(&mut executor).unwrap();
-        let mut selected = executor.spawn().unwrap();
-        let mut sibling = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let owner = lock(&path, false)?;
+        let mut executor = gated_command();
+        owner.inherit_in_child(&mut executor)?;
+        let mut selected = executor.spawn()?;
+        let sibling = gated_command().spawn();
         drop(executor);
         drop(owner);
 
-        let held_by_selected = try_lock_cloexec(&path).unwrap().is_none();
-        selected.kill().unwrap();
-        selected.wait().unwrap();
-        let released = try_lock_cloexec(&path).unwrap().is_some();
-        sibling.kill().unwrap();
-        sibling.wait().unwrap();
-        assert!(held_by_selected && released);
+        let held_by_selected = try_lock_cloexec(&path);
+        // Waiting closes the stdin gate, so the selected child can exit.
+        let selected_status = selected.wait();
+        let released_while_sibling_running = try_lock_cloexec(&path);
+        let sibling_status = sibling.and_then(|mut child| child.wait());
+        assert!(selected_status?.success() && sibling_status?.success());
+        assert!(held_by_selected?.is_none());
+        assert!(released_while_sibling_running?.is_some());
+        Ok(())
     }
 }

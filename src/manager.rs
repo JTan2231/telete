@@ -1195,8 +1195,8 @@ mod tests {
 
     #[test]
     fn default_repositories_share_one_slot_across_workflow_stages() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let root = temporary.path().canonicalize()?;
+        let temporary = crate::test_support::tempdir()?;
+        let root = temporary.path();
         let shared = Queue::at(root.join("shared"), true)?.context("test shared queue")?;
         let (_a, mut first, base) = fixture()?;
         batch_workflow(&mut first, &base);
@@ -1243,8 +1243,8 @@ mod tests {
 
     #[test]
     fn a_repository_can_change_queue_mode_after_its_work_settles() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let root = temporary.path().canonicalize()?;
+        let temporary = crate::test_support::tempdir()?;
+        let root = temporary.path();
         let shared = Queue::at(root.join("shared"), true)?.context("test shared queue")?;
         let (_repository, project, _) = fixture()?;
         let (paths, repository_job) = enqueue(&project, "HEAD")?;

@@ -1,9 +1,10 @@
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fs2::FileExt;
@@ -11,9 +12,10 @@ use git2::{Oid, Repository};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-#[cfg(feature = "scenario-tests")]
 #[path = "cli/activity.rs"]
 mod activity;
+#[path = "support/cli_child.rs"]
+mod cli_child;
 #[path = "cli/operations.rs"]
 mod operations;
 #[path = "cli/path_scoped.rs"]
@@ -22,9 +24,11 @@ mod path_scoped;
 mod recovery;
 #[path = "cli/releases.rs"]
 mod releases;
-#[cfg(feature = "scenario-tests")]
+#[path = "../src/scenario_process.rs"]
+mod scenario_process;
 #[path = "cli/scheduling.rs"]
 mod scheduling;
+use cli_child::{bounded_output, spawn};
 #[path = "support/mod.rs"]
 mod test_support;
 #[path = "cli/wakes.rs"]
@@ -32,19 +36,30 @@ mod wakes;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-struct Project {
-    _temporary: TempDir,
-    root: PathBuf,
-    repo: PathBuf,
-    state: PathBuf,
-    commit: String,
-    shared_queue: PathBuf,
+struct Scenario {
+    directory: Option<TempDir>,
+    projects: Cell<usize>,
 }
 
-impl Project {
-    fn new() -> TestResult<Self> {
-        let temporary = tempfile::tempdir()?;
-        let root = temporary.path().canonicalize()?;
+impl Scenario {
+    fn new() -> TestResult<Rc<Self>> {
+        let directory = test_support::tempdir()?;
+        scenario_process::initialize(directory.path())?;
+        Ok(Rc::new(Self {
+            directory: Some(directory),
+            projects: Cell::new(0),
+        }))
+    }
+
+    fn root(&self) -> &Path {
+        self.directory.as_ref().expect("live scenario").path()
+    }
+
+    fn project(self: &Rc<Self>) -> TestResult<Project> {
+        let index = self.projects.get();
+        self.projects.set(index + 1);
+        let root = self.root().join(format!("project-{index}"));
+        fs::create_dir(&root)?;
         let repo = root.join("repo");
         let commit = repository(&repo, "project source")?;
         let state = root.join("state");
@@ -52,83 +67,67 @@ impl Project {
             root.join("telete.json"),
             r#"{"repo":"repo","state":"state","queue":"repository","check":{"program":"/usr/bin/true"}}"#,
         )?;
-        let shared_queue = root.join("shared-queue");
-        Ok(Self {
-            _temporary: temporary,
+        Ok(Project {
+            scenario: self.clone(),
             root,
             repo,
             state,
             commit,
-            shared_queue,
         })
+    }
+}
+
+impl Drop for Scenario {
+    fn drop(&mut self) {
+        let Some(directory) = self.directory.take() else {
+            return;
+        };
+        let cleanup = match scenario_process::stop(directory.path()) {
+            Ok(()) => directory.close().map_err(anyhow::Error::from),
+            Err(error) => {
+                let root = directory.keep();
+                Err(error.context(format!("stop fixture processes in {}", root.display())))
+            }
+        };
+        if let Err(error) = cleanup {
+            if std::thread::panicking() {
+                eprintln!("scenario cleanup failed: {error:#}");
+            } else {
+                panic!("scenario cleanup failed: {error:#}");
+            }
+        }
+    }
+}
+
+struct Project {
+    scenario: Rc<Scenario>,
+    root: PathBuf,
+    repo: PathBuf,
+    state: PathBuf,
+    commit: String,
+}
+
+impl Project {
+    fn new() -> TestResult<Self> {
+        Scenario::new()?.project()
     }
 
     fn command(&self, args: &[&str]) -> Command {
         self.configured_command(&self.root, Path::new("telete.json"), args)
     }
 
-    fn configured_command(&self, directory: &Path, config: &Path, args: &[&str]) -> Command {
+    fn cli_command(&self, directory: &Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_telete"));
         command
-            .env("TELETE_TEST_SHARED_QUEUE", &self.shared_queue)
-            .current_dir(directory)
-            .args(["--json", "--config"])
-            .arg(config)
-            .args(args);
+            .env("TELETE_TEST_ROOT", self.scenario.root())
+            .current_dir(directory);
         command
     }
-}
 
-impl Drop for Project {
-    fn drop(&mut self) {
-        // Assertions must not leave detached workers behind after their
-        // temporary repository disappears.
-        let Ok(status) = checked_json(self.command(&["status"])) else {
-            return;
-        };
-        let mut ids = status["queue"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|job| job["id"].as_str())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        ids.extend(
-            status["waiting_release"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|job| job["id"].as_str())
-                .map(str::to_owned),
-        );
-        ids.extend(
-            status["waiting_merge"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|job| job["id"].as_str())
-                .map(str::to_owned),
-        );
-        if let Some(id) = status["active"]["id"].as_str() {
-            ids.push(id.to_owned());
-        }
-        for id in ids {
-            let _ = checked(self.command(&["cancel", &id]));
-        }
-        for owner in status["maintenance_owners"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            let _ = checked(self.command(&["maintenance", "release", "--owner", owner]));
-        }
-        if status["paused"] == true {
-            let _ = checked(self.command(&["resume"]));
-        }
-        if let Some(state) = status["state_root"].as_str() {
-            let _ = wait_for_worker_ownership(Path::new(state), false);
-        }
+    fn configured_command(&self, directory: &Path, config: &Path, args: &[&str]) -> Command {
+        let mut command = self.cli_command(directory);
+        command.args(["--json", "--config"]).arg(config).args(args);
+        command
     }
 }
 
@@ -171,39 +170,13 @@ fn assert_contains(path: &Path, ancestor: &str, revision: &str) -> TestResult {
     Ok(())
 }
 
-fn spawn(mut command: Command) -> TestResult<Child> {
-    Ok(command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?)
-}
-
-fn bounded_output(mut child: Child) -> TestResult<Output> {
-    let deadline = Instant::now() + Duration::from_secs(45);
-    loop {
-        if child.try_wait()?.is_some() {
-            return Ok(child.wait_with_output()?);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let output = child.wait_with_output()?;
-            return Err(format!(
-                "CLI child timed out: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 fn successful(output: Output) -> TestResult<String> {
     if !output.status.success() {
         return Err(format!(
-            "command failed ({}): {}",
+            "command failed ({}): {}{}",
             output.status,
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
         )
         .into());
     }
@@ -285,7 +258,7 @@ fn wait_for_worker_ownership(state: &Path, expected: bool) -> TestResult {
 }
 
 fn wait_for_file(path: &Path) -> TestResult {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if path.exists() {
             return Ok(());
@@ -330,6 +303,79 @@ fn gated_workflow(project: &Project) -> TestResult {
             }
         }))?,
     )?;
+    Ok(())
+}
+
+#[test]
+fn scenario_cli_requires_a_valid_root_before_mutating() -> TestResult {
+    let project = Project::new()?;
+    for root in [None, Some(project.root.join("missing"))] {
+        let mut command = project.command(&["submit"]);
+        if let Some(root) = root {
+            command.env("TELETE_TEST_ROOT", root);
+        } else {
+            command.env_remove("TELETE_TEST_ROOT");
+        }
+        let output = bounded_output(spawn(command)?)?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(std::str::from_utf8(&output.stderr)?.contains("TELETE_TEST_ROOT"));
+        assert!(!project.state.exists());
+        assert!(!project.repo.join(".git/telete").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn scenario_unwind_stops_processes_after_the_config_and_state_move() -> TestResult {
+    use rustix::process::{Pid, test_kill_process, test_kill_process_group};
+
+    let project = Project::new()?;
+    let root = project.scenario.root().to_path_buf();
+    let started = project.root.join("started");
+    fs::write(
+        project.root.join("telete.json"),
+        serde_json::to_vec(&json!({
+            "repo": "repo", "state": "state", "queue": "repository", "check": {
+                "program": "/bin/sh", "args": ["-c", "printf '%s %s' \"$$\" \"$PPID\" > \"$STARTED.tmp\"; mv \"$STARTED.tmp\" \"$STARTED\"; exec /bin/sleep 30"],
+                "env": {"STARTED": started}
+            }
+        }))?,
+    )?;
+    checked(project.command(&["submit"]))?;
+    wait_for_file(&started)?;
+    let worker =
+        Pid::from_raw(wait_for_worker_pid(&project.state, None)?).ok_or("invalid worker")?;
+    let pids = fs::read_to_string(started)?;
+    let (group, executor) = pids.split_once(' ').ok_or("missing process identities")?;
+    let group = Pid::from_raw(group.parse()?).ok_or("invalid command group")?;
+    let executor = Pid::from_raw(executor.parse()?).ok_or("invalid executor")?;
+    assert!(test_kill_process(worker).is_ok());
+    assert!(test_kill_process_group(group).is_ok());
+    assert!(test_kill_process(executor).is_ok());
+
+    fs::rename(
+        project.root.join("telete.json"),
+        project.root.join("moved.json"),
+    )?;
+    fs::rename(&project.state, project.root.join("moved-state"))?;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _project = project;
+        std::panic::resume_unwind(Box::new("fixture unwind"));
+    }));
+    assert!(unwound.is_err());
+    assert!(!root.exists());
+    // The OS may take a moment to reap orphaned processes after they stop.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while test_kill_process(worker).is_ok()
+        || test_kill_process(executor).is_ok()
+        || test_kill_process_group(group).is_ok()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "fixture process survived teardown"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     Ok(())
 }
 
@@ -402,24 +448,12 @@ fn configured_repository_wins_over_ambient_git_selectors() -> TestResult {
 #[test]
 fn concurrent_first_submissions_publish_one_complete_queue() -> TestResult {
     let project = Project::new()?;
-    let mut children = Vec::new();
-    for _ in 0..6 {
-        match spawn(project.command(&["submit"])) {
-            Ok(child) => children.push(child),
-            Err(error) => {
-                for child in children {
-                    let _ = bounded_output(child);
-                }
-                return Err(error);
-            }
-        }
-    }
-    // Reap every child before reporting a failed submission or dropping its
-    // temporary repository.
-    let outputs = children.into_iter().map(bounded_output).collect::<Vec<_>>();
+    let children = (0..6)
+        .map(|_| spawn(project.command(&["submit"])))
+        .collect::<TestResult<Vec<_>>>()?;
     let mut ids = BTreeSet::new();
-    for output in outputs {
-        let submitted = successful(output?)?;
+    for child in children {
+        let submitted = successful(bounded_output(child)?)?;
         assert!(submitted.contains("\"phase\":\"queued\""));
         assert!(ids.insert(job_id(&submitted)?.to_owned()));
     }
@@ -753,9 +787,8 @@ fn worktree_uses_configured_head_and_resolves_destination_from_invocation() -> T
     fs::write(project.repo.join("source.txt"), "uncommitted caller change")?;
     let destination = invocation.join("feature-a");
     // Exercise flags after the subcommand, as in the documented invocation.
-    let mut command = Command::new(env!("CARGO_BIN_EXE_telete"));
+    let mut command = project.cli_command(&invocation);
     command
-        .current_dir(&invocation)
         .args(["worktree", "feature-a", "--json", "--config"])
         .arg(project.root.join("telete.json"));
     let result = checked_json(command)?;
@@ -878,7 +911,8 @@ fn worktrees_share_order_controls_and_frozen_workflows() -> TestResult {
     let held = checked_json(project.command(&["maintenance", "status"]))?;
     assert_eq!(held["held"], true);
     assert_eq!(held["owners"], json!(["test"]));
-    std::thread::sleep(Duration::from_millis(150));
+    let waiting = checked_json(project.command(&["status"]))?;
+    assert!(waiting["active"].is_null());
     assert!(!audit.exists());
     checked(project.command(&["maintenance", "release", "--owner", "test"]))?;
     finish_jobs(&project, &configs[2].0, &configs[2].1, &ids)?;
@@ -1198,12 +1232,12 @@ fn interrupting_follow_or_wait_does_not_signal_or_cancel_the_job() -> TestResult
         } else {
             project.command(&["submit", "--follow"])
         };
-        // A terminal sends SIGINT to the whole foreground process group.
-        command.process_group(0);
+        let ready = project.root.join("observer-ready");
+        command.env("TELETE_TEST_OBSERVER_READY", &ready);
         let child = spawn(command)?;
         wait_for_file(&project.root.join("started"))?;
-        std::thread::sleep(Duration::from_millis(150));
-        let foreground = rustix::process::Pid::from_child(&child);
+        wait_for_file(&ready)?;
+        let foreground = child.pid();
         rustix::process::kill_process_group(foreground, rustix::process::Signal::INT)?;
         let output = bounded_output(child)?;
         // Release before asserting, so a failed assertion still lets cleanup

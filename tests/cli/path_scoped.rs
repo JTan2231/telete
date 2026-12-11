@@ -25,7 +25,8 @@ fn add_file(project: &Project, path: &str, content: &str) -> TestResult<String> 
 }
 
 fn recording_command(project: &Project, id: &str, inputs: &[&str], script: &str) -> Value {
-    let capture = r#"/usr/bin/python3 -c 'import json,os; print(json.dumps(json.load(open(os.environ["TELETE_CONTEXT"]))))' >> "$AUDIT""#;
+    // The context is formatted JSON. Remove the formatting newlines for JSONL.
+    let capture = r#"{ /usr/bin/tr -d '\n' < "$TELETE_CONTEXT"; printf '\n'; } >> "$AUDIT""#;
     let mut command = json!({
         "id": id,
         "program": "/bin/sh",
@@ -62,7 +63,7 @@ fn submit(project: &Project, revision: &str) -> TestResult<String> {
 }
 
 fn wait(project: &Project, id: &str) -> TestResult {
-    let settled = checked_json(project.command(&["wait", id, "--timeout", "20"]))?;
+    let settled = checked_json(project.command(&["wait", id]))?;
     assert_eq!(settled["job"]["phase"], "succeeded");
     Ok(())
 }

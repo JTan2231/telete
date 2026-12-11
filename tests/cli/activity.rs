@@ -20,9 +20,8 @@ fn activity_catalog_registration_retries_after_a_queue_mutation() -> TestResult 
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     let primary = Project::new()?;
-    let mut project = Project::new()?;
-    project.shared_queue.clone_from(&primary.shared_queue);
-    let catalog = primary.shared_queue.join("catalog");
+    let project = primary.scenario.project()?;
+    let catalog = primary.scenario.root().join("queue-catalog");
     fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -84,7 +83,8 @@ fn activity_selects_an_empty_queue_without_initializing_state() -> TestResult {
         assert_eq!(snapshot[field], json!([]));
     }
     assert!(!project.state.exists());
-    assert!(!project.shared_queue.exists());
+    assert!(!project.scenario.root().join("queue-catalog").exists());
+    assert!(!project.scenario.root().join("shared-queue").exists());
     assert!(!project.repo.join(".git/telete").exists());
     Ok(())
 }
@@ -92,8 +92,7 @@ fn activity_selects_an_empty_queue_without_initializing_state() -> TestResult {
 #[test]
 fn activity_discovers_idle_catalog_queues_and_deduplicates_config_seeds() -> TestResult {
     let primary = Project::new()?;
-    let mut completed = Project::new()?;
-    completed.shared_queue.clone_from(&primary.shared_queue);
+    let completed = primary.scenario.project()?;
     checked(completed.command(&["worktree", "linked"]))?;
     let linked = completed.root.join("linked");
     let linked_config = write_worktree_config(&linked)?;
@@ -120,14 +119,18 @@ fn activity_discovers_idle_catalog_queues_and_deduplicates_config_seeds() -> Tes
     let output = checked(seeded)?;
     assert_eq!(records(&output)?.len(), 3);
     assert!(!linked.join(".telete").exists());
+
+    let unrelated = Project::new()?;
+    let other = records(&checked(unrelated.command(&["activity", "--all"]))?)?;
+    assert_eq!(other.len(), 2);
+    queue(&other, "queue_snapshot", &unrelated.state)?;
     Ok(())
 }
 
 #[test]
 fn activity_reports_missing_bound_runtime_and_bad_config_seed() -> TestResult {
     let primary = Project::new()?;
-    let mut missing = Project::new()?;
-    missing.shared_queue.clone_from(&primary.shared_queue);
+    let missing = primary.scenario.project()?;
     checked(missing.command(&["pause"]))?;
     let saved = missing.root.join("saved-runtime");
     fs::rename(&missing.state, &saved)?;
@@ -217,8 +220,7 @@ fn wait_for_refresh(path: &Path, predicate: impl Fn(&[Value]) -> bool) -> TestRe
 #[test]
 fn activity_reports_busy_queue_independently_and_follow_recovers() -> TestResult {
     let primary = Project::new()?;
-    let mut busy = Project::new()?;
-    busy.shared_queue.clone_from(&primary.shared_queue);
+    let busy = primary.scenario.project()?;
     checked(busy.command(&["pause"]))?;
     let db = rusqlite::Connection::open(busy.state.join("queue.sqlite3"))?;
     db.execute_batch("BEGIN EXCLUSIVE;")?;
@@ -236,8 +238,13 @@ fn activity_reports_busy_queue_independently_and_follow_recovers() -> TestResult
     );
 
     let path = primary.root.join("activity.jsonl");
-    let mut command = primary.command(&["activity", "--all", "--follow"]);
-    let child = command.stdout(fs::File::create(&path)?).spawn()?;
+    let command = primary.command(&["activity", "--all", "--follow"]);
+    let stdout = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let child = cli_child::spawn_to(command, stdout)?;
     let observed = (|| -> TestResult {
         wait_for_refresh(&path, |records| {
             queue(records, "queue_error", &busy.state).is_ok()
@@ -248,10 +255,7 @@ fn activity_reports_busy_queue_independently_and_follow_recovers() -> TestResult
                 .is_ok_and(|snapshot| snapshot["paused"] == true && snapshot["refresh"] != 1)
         })
     })();
-    rustix::process::kill_process(
-        rustix::process::Pid::from_child(&child),
-        rustix::process::Signal::INT,
-    )?;
+    rustix::process::kill_process(child.pid(), rustix::process::Signal::INT)?;
     assert_eq!(bounded_output(child)?.status.code(), Some(130));
     observed
 }

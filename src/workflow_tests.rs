@@ -26,8 +26,8 @@ fn fixture_command(
 }
 
 fn fixture() -> Result<(tempfile::TempDir, ProjectConfig, CommitId)> {
-    let temporary = tempfile::tempdir()?;
-    let directory = temporary.path().canonicalize()?;
+    let temporary = crate::test_support::tempdir()?;
+    let directory = temporary.path();
     let repo = directory.join("project");
     fs::create_dir(&repo)?;
     let paths = Paths::selected(directory.join("state"), false)?;
@@ -110,7 +110,7 @@ fn source_is_resolved_at_submission_and_success_discards_details() -> Result<()>
 fn linked_checkouts_submit_in_one_order_with_their_selected_workflows() -> Result<()> {
     let (temporary, project, original) = fixture()?;
     let (paths, first) = enqueue(&project, "HEAD")?;
-    let linked = temporary.path().canonicalize()?.join("feature");
+    let linked = temporary.path().join("feature");
     crate::test_support::worktree(&project.repo, "feature", &linked, &original.0)?;
     fs::write(linked.join("payload.txt"), "feature source\n")?;
     let selected = record_commit(&linked)?;
@@ -138,7 +138,7 @@ fn linked_checkouts_submit_in_one_order_with_their_selected_workflows() -> Resul
 fn accepted_source_survives_removal_of_the_queue_origin_checkout() -> Result<()> {
     let (temporary, mut project, original) = fixture()?;
     let primary = project.repo.clone();
-    let linked = temporary.path().canonicalize()?.join("feature");
+    let linked = temporary.path().join("feature");
     crate::test_support::worktree(&primary, "feature", &linked, &original.0)?;
     project.repo = linked.clone();
     let (paths, id) = enqueue(&project, "HEAD")?;

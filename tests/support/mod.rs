@@ -1,5 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -7,6 +8,14 @@ use git2::{
     Commit, IndexAddOption, Oid, Repository, RepositoryInitOptions, Signature, WorktreeAddOptions,
 };
 use serde_json::Value;
+
+pub fn tempdir() -> io::Result<tempfile::TempDir> {
+    let parent = std::env::temp_dir().canonicalize()?;
+    tempfile::Builder::new()
+        .prefix("telete-test-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
 
 pub fn init(path: &Path) -> Result<Repository> {
     Ok(Repository::init_opts(

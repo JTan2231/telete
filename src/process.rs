@@ -484,10 +484,15 @@ pub(crate) fn supervise(
             .arg(directory)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .process_group(0);
+            .stderr(Stdio::from(log));
         admission.inherit_in_child(&mut executor)?;
-        let mut child = executor.spawn()?;
+        // A recover command can start an executor from the foreground CLI
+        // as well as from a worker. Own both paths through the fixture.
+        #[cfg(feature = "scenario-tests")]
+        let mut child =
+            crate::scenario_process::spawn(&crate::shared_queue::scenario_root()?, executor)?;
+        #[cfg(not(feature = "scenario-tests"))]
+        let mut child = executor.process_group(0).spawn()?;
         paths::atomic_json(
             &directory.join("supervisor.json"),
             &serde_json::json!({"schema":1,"pid":child.id()}),
@@ -545,7 +550,7 @@ mod tests {
     use super::*;
 
     fn fixture() -> (tempfile::TempDir, Paths, CommandSpec) {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = crate::test_support::tempdir().unwrap();
         let paths = Paths::for_test(directory.path().join("work")).unwrap();
         let request = CommandSpec {
             program: "/bin/sh".into(),
@@ -623,7 +628,11 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!while_running.unwrap(), "command still owns the group");
-        assert!(stopped(&directory).unwrap(), "command group has stopped");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stopped(&directory).unwrap() {
+            assert!(Instant::now() < deadline, "command group has not stopped");
+            thread::sleep(Duration::from_millis(5));
+        }
         assert!(observe(&directory).unwrap().is_none());
     }
 
@@ -790,10 +799,11 @@ mod tests {
     #[test]
     fn output_overflow_retains_terminal_status_and_diagnostics() {
         let (_temporary, paths, mut request) = fixture();
+        // Printable bytes reach the limit without expanding the JSON receipt.
         request.args = vec![
             "-c".into(),
             format!(
-                "/usr/bin/head -c {} /dev/zero; printf diagnostic >&2; exit 0",
+                r"/usr/bin/head -c {} /dev/zero | /usr/bin/tr '\000' x; printf diagnostic >&2; exit 0",
                 OUTPUT_LIMIT + 1
             ),
         ];

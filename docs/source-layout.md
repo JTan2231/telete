@@ -21,14 +21,16 @@ supervisor and worker. Development worktree creation adds a linked checkout
 without opening or changing runtime state.
 
 `ci.sh` selects this repository's `ci/workflow.json` project config, which points
-to `.telete/` for runtime state. `ci/check.sh` runs formatting, Clippy, tests, and a
-CLI build. After checks succeed, `ci/install.sh` builds the release binary and
-installs it and the manual under `~/.local/`, or a selected `--prefix`. The same
-installer supports bootstrapping directly. The tests under `src/` check queue
-and execution behavior. Run the full suite with
-`cargo test --locked --features scenario-tests -- --test-threads=1`.
-The cross-repository CLI scenario uses this test feature to give its workers
-a shared scheduler in a temporary directory, including when CI itself already
+to `.telete/` for runtime state. `ci/check.sh` checks formatting, runs Clippy and
+tests, and checks compilation of the production CLI. After checks succeed,
+`ci/install.sh` builds the release binary and installs it and the manual under
+`~/.local/`, or a selected `--prefix`. The same installer supports bootstrapping
+directly.
+
+Run the unit suite with `cargo test`. Run the complete suite in parallel with
+`cargo test --locked --target host-tuple --features scenario-tests`. The explicit
+target puts the scenario executable under `target/<host>/debug/`. Each CLI
+scenario owns a private temporary catalog and scheduler, even when CI already
 holds the account's execution slot.
 
 `Cargo.toml` owns the package version. Before committing a release,

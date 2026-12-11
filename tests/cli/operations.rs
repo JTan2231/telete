@@ -109,16 +109,9 @@ fn maintenance_holds_drain_active_work_and_release_by_owner() -> TestResult {
             json!(["release"])
         };
         assert_eq!(waiting["maintenance_owners"], owners);
-        let observed = bounded_output(spawn(project.command(&[
-            "wait",
-            next_id,
-            "--timeout",
-            "1",
-        ]))?)?;
-        assert_eq!(observed.status.code(), Some(1));
-        let observed: Value = serde_json::from_slice(&observed.stdout)?;
-        assert_eq!(observed["observation"], "timeout");
-        assert_eq!(observed["job"]["phase"], "queued");
+        assert!(waiting["active"].is_null());
+        assert_eq!(waiting["queue"][0]["id"], next_id);
+        assert_eq!(waiting["queue"][0]["phase"], "queued");
         assert_eq!(
             fs::read_to_string(project.root.join("started"))?,
             "started\n"

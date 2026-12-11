@@ -829,7 +829,7 @@ mod tests {
 
     #[test]
     fn project_freezes_wake_settings_and_rejects_unknown_notify() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::test_support::tempdir()?;
         let path = directory.path().join("telete.json");
         let mut value = json!({
             "repo": ".", "state": ".telete",
@@ -900,7 +900,7 @@ mod tests {
 
     #[test]
     fn project_defaults_integration_for_new_deployments_only() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::test_support::tempdir()?;
         let config = directory.path().join("telete.json");
         let mut value = json!({
             "repo": ".", "state": ".telete",
@@ -998,7 +998,7 @@ mod tests {
 
     #[test]
     fn project_config_reads_repair_amend_and_batch_selection() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::test_support::tempdir()?;
         let path = directory.path().join("telete.json");
         std::fs::write(
             &path,
@@ -1101,7 +1101,7 @@ mod tests {
 
     #[test]
     fn config_paths_are_relative_to_config_and_old_fields_are_rejected() -> Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::test_support::tempdir()?;
         let config_dir = directory.path().join("config");
         std::fs::create_dir(&config_dir)?;
         let path = config_dir.join("telete.json");

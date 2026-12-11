@@ -9,6 +9,8 @@ mod paths;
 mod process;
 mod repository_queue;
 mod runtime;
+#[cfg(all(feature = "scenario-tests", not(test)))]
+mod scenario_process;
 mod shared_queue;
 mod store;
 #[cfg(test)]
@@ -165,6 +167,8 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<i32> {
+    #[cfg(feature = "scenario-tests")]
+    shared_queue::scenario_root()?;
     git::configure()?;
     if let Command::Activity {
         all,
@@ -202,12 +206,16 @@ async fn observe(
     job: &str,
     timeout: Option<u64>,
 ) -> Result<(serde_json::Value, i32)> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt()).context("observe terminal interruption")?;
+    #[cfg(feature = "scenario-tests")]
+    if let Some(ready) = std::env::var_os("TELETE_TEST_OBSERVER_READY") {
+        std::fs::write(ready, "")?;
+    }
     let mut value = tokio::select! {
         result = manager::wait(paths, job, timeout) => result?,
-        signal = tokio::signal::ctrl_c() => {
-            signal.context("observe terminal interruption")?;
-            std::process::exit(130);
-        }
+        _ = interrupt.recv() => std::process::exit(130),
     };
     let code =
         i32::from(value["observation"] != "terminal" || value["job"]["phase"] != "succeeded");

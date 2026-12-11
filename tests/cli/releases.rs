@@ -97,7 +97,6 @@ fn concurrent_retries_from_both_members_deploy_one_frozen_release() -> TestResul
     assert_eq!(failed["release"]["members"], json!([first, second]));
     wait_for_worker_ownership(&project.state, false)?;
     assert!(!project.root.join("deployments").exists());
-    #[cfg(feature = "scenario-tests")]
     {
         let before = activity::records(&checked(project.command(&["activity"]))?)?;
         let before = activity::queue(&before, "queue_snapshot", &project.state)?;
@@ -143,7 +142,6 @@ fn concurrent_retries_from_both_members_deploy_one_frozen_release() -> TestResul
         format!("{released}\n")
     );
     wait_for_worker_ownership(&project.state, false)?;
-    #[cfg(feature = "scenario-tests")]
     {
         let after = activity::records(&checked(project.command(&["activity"]))?)?;
         let after = activity::queue(&after, "queue_snapshot", &project.state)?;

@@ -1321,7 +1321,7 @@ mod tests {
 
     #[test]
     fn scoped_ci_selects_the_remote_primary_branch_and_explicit_overrides() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let path = temporary.path().join("repository");
         let repo = crate::test_support::init(&path)?;
         fs::write(path.join("source"), "original")?;
@@ -1367,7 +1367,7 @@ mod tests {
     fn scoped_ci_sees_renamed_paths_and_committed_mode_changes() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let path = temporary.path().join("repository");
         let repo = crate::test_support::init(&path)?;
         for file in ["old", "script", "unchanged"] {
@@ -1405,7 +1405,7 @@ mod tests {
     }
 
     fn check_amendment_metadata(format: git2::ObjectFormat) -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let path = temporary.path().join("repo");
         let repo = git2::Repository::init_opts(
             &path,
@@ -1447,8 +1447,8 @@ mod tests {
 
     #[test]
     fn sha256_source_survives_in_a_detached_job_worktree() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let root = temporary.path().canonicalize()?;
+        let temporary = crate::test_support::tempdir()?;
+        let root = temporary.path();
         let paths = Paths::discovery(root.join("queue"));
         let path = root.join("repo");
         let repo = git2::Repository::init_opts(
@@ -1477,8 +1477,8 @@ mod tests {
 
     #[test]
     fn checked_out_publication_keeps_the_old_tip_when_the_index_is_locked() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let root = temporary.path().canonicalize()?;
+        let temporary = crate::test_support::tempdir()?;
+        let root = temporary.path();
         let paths = Paths::discovery(root.join("queue"));
         let path = root.join("repo");
         let repo = crate::test_support::init(&path)?;
@@ -1503,8 +1503,8 @@ mod tests {
 
     #[test]
     fn cleanup_preserves_ignored_worktree_files() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let root = temporary.path().canonicalize()?;
+        let temporary = crate::test_support::tempdir()?;
+        let root = temporary.path();
         let paths = Paths::discovery(root.join("queue"));
         let repo = root.join("repo");
         let checkout = root.join("topic");
@@ -1535,8 +1535,8 @@ mod tests {
 
     #[test]
     fn cleanup_keeps_worktree_when_only_the_replacement_landed() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let root = temporary.path().canonicalize()?;
+        let temporary = crate::test_support::tempdir()?;
+        let root = temporary.path();
         let paths = Paths::discovery(root.join("queue"));
         let path = root.join("repo");
         let repo = crate::test_support::init(&path)?;

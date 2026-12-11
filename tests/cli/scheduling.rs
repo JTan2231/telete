@@ -2,15 +2,12 @@ use super::*;
 
 #[test]
 fn global_repositories_share_a_slot_while_an_independent_repository_runs() -> TestResult {
-    let temporary = tempfile::tempdir()?;
-    let scheduler = temporary.path().canonicalize()?.join("shared-queue");
-    let mut first = Project::new()?;
-    let mut second = Project::new()?;
-    let mut independent = Project::new()?;
-    independent.shared_queue = scheduler.clone();
+    let scenario = Scenario::new()?;
+    let first = scenario.project()?;
+    let second = scenario.project()?;
+    let independent = scenario.project()?;
 
-    for project in [&mut first, &mut second] {
-        project.shared_queue = scheduler.clone();
+    for project in [&first, &second] {
         gated_workflow(project)?;
         let path = project.root.join("telete.json");
         let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
@@ -48,7 +45,7 @@ fn global_repositories_share_a_slot_while_an_independent_repository_runs() -> Te
     assert!(!second.root.join("started").exists());
 
     // An older active queue can be discovered from the scheduler alone.
-    fs::remove_file(scheduler.join("catalog/queues.json"))?;
+    fs::remove_file(scenario.root().join("queue-catalog/queues.json"))?;
     let report = activity::records(&checked(second.command(&["activity", "--all"]))?)?;
     assert_eq!(report.len(), 3);
     assert_eq!(

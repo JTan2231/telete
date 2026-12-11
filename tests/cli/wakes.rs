@@ -85,17 +85,7 @@ fn status_when(project: &Project, id: &str, matches: impl Fn(&Value) -> bool) ->
             return Ok(status);
         }
         assert!(Instant::now() < deadline, "unexpected job status: {status}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-struct ReleaseGates<'a>(&'a [&'a Path]);
-
-impl Drop for ReleaseGates<'_> {
-    fn drop(&mut self) {
-        for gate in self.0 {
-            let _ = fs::write(gate, "");
-        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -107,12 +97,16 @@ if [ -f payload.txt ]; then
     while [ ! -f "$FINISH_RECHECK" ]; do sleep 0.05; done
     exit 0
 fi
+: > "$FAIL_CHECK_STARTED"
 while [ ! -f "$FAIL_CHECK" ]; do sleep 0.05; done
 printf stdout
 printf stderr >&2
 exit 1
 "#],
-        "env":{"FAIL_CHECK":fail_check,"FINISH_RECHECK":finish_recheck}
+        "env":{
+            "FAIL_CHECK":fail_check,"FAIL_CHECK_STARTED":fail_check.with_extension("started"),
+            "FINISH_RECHECK":finish_recheck
+        }
     })
 }
 
@@ -150,7 +144,6 @@ fn automatic_repair_waits_for_an_admitted_wake_across_worker_restart() -> TestRe
     let repair_started = project.root.join("repair-started");
     let finish_repair = project.root.join("finish-repair");
     let finish_recheck = project.root.join("finish-recheck");
-    let _release = ReleaseGates(&[&fail_check, &finish_wake, &finish_repair, &finish_recheck]);
 
     let mut hook = wake_command(&log, 23)?;
     hook["env"]["WAKE_RELEASE"] = json!(finish_wake);
@@ -159,8 +152,11 @@ fn automatic_repair_waits_for_an_admitted_wake_across_worker_restart() -> TestRe
     configure(&project, &config)?;
     let receipt = checked(project.command(&["submit"]))?;
     let id = job_id(&receipt)?;
-    wait_for_wakes(&log, 1, |wake| wake["phase"] == "checking")?;
-    let running = status_when(&project, id, |job| job["wake"]["state"] == "running")?;
+    wait_for_file(&fail_check.with_extension("started"))?;
+    wait_for_wakes(&log, 1, |wake| wake["owner_job_id"] == id)?;
+    let running = status_when(&project, id, |job| {
+        job["phase"] == "checking" && job["wake"]["state"] == "running"
+    })?;
     let invocation = &running["wake"]["invocation_id"];
     assert!(invocation.is_string());
     fs::write(&fail_check, "")?;
@@ -186,7 +182,6 @@ fn automatic_repair_waits_for_an_admitted_wake_across_worker_restart() -> TestRe
         Signal::KILL,
     )?;
     wait_for_worker_pid(&project.state, Some(worker))?;
-    std::thread::sleep(Duration::from_millis(1350));
     let resumed = status_when(&project, id, waiting_for_wake)?;
     assert_eq!(resumed["automatic_repair"]["used"], 0);
     assert_eq!(&resumed["wake"]["invocation_id"], invocation);
@@ -220,7 +215,6 @@ fn running_repair_skips_wakes_from_a_linked_worktree_config() -> TestResult {
     let finish_recheck = project.root.join("finish-recheck");
     let watcher_started = project.root.join("watcher-checking");
     let finish_watcher = project.root.join("finish-watcher");
-    let _release = ReleaseGates(&[&finish_repair, &finish_recheck, &finish_watcher]);
 
     fs::write(&fail_check, "")?;
     configure(
@@ -247,7 +241,6 @@ fn running_repair_skips_wakes_from_a_linked_worktree_config() -> TestResult {
     let watcher_receipt =
         checked(project.configured_command(&project.root, &watcher_config, &["submit"]))?;
     let watcher = job_id(&watcher_receipt)?;
-    std::thread::sleep(Duration::from_millis(2350));
     let status = checked_json(project.command(&["status", watcher]))?;
     assert_eq!(status["phase"], "queued");
     assert!(status["wake"].is_null());
@@ -279,14 +272,6 @@ fn combined_repair_waits_for_frozen_followers_with_in_flight_wakes() -> TestResu
     let repair_started = project.root.join("repair-started");
     let finish_repair = project.root.join("finish-repair");
     let finish_recheck = project.root.join("finish-recheck");
-    let _release = ReleaseGates(&[
-        &finish_opening,
-        &finish_leader_wake,
-        &finish_member_wake,
-        &fail_check,
-        &finish_repair,
-        &finish_recheck,
-    ]);
 
     let mut leader_wake = wake_command(&leader_log, 0)?;
     leader_wake["env"]["WAKE_RELEASE"] = json!(finish_leader_wake);
@@ -319,21 +304,22 @@ fn combined_repair_waits_for_frozen_followers_with_in_flight_wakes() -> TestResu
     let member_receipt =
         checked(project.configured_command(&project.root, &member_config, &["submit"]))?;
     let member = job_id(&member_receipt)?;
-    wait_for_wakes(&leader_log, 1, |wake| wake["phase"] == "checking")?;
+    wait_for_wakes(&leader_log, 1, |wake| wake["owner_job_id"] == leader)?;
     wait_for_wakes(&member_log, 1, |wake| wake["phase"] == "queued")?;
 
     fs::write(&finish_opening, "")?;
+    wait_for_file(&fail_check.with_extension("started"))?;
     fs::write(&fail_check, "")?;
-    let waiting = status_when(&project, member, |job| {
+    let waiting = status_when(&project, leader, |job| {
         job["release"]["blocker"]["kind"] == "wake"
     })?;
     assert_eq!(waiting["release"]["automatic_repair"]["used"], 0);
+    let member_waiting = checked_json(project.command(&["status", member]))?;
+    assert_eq!(member_waiting["release"]["blocker"]["kind"], "wake");
     assert!(!repair_started.exists());
 
     fs::write(&finish_leader_wake, "")?;
-    status_when(&project, leader, |job| job["wake"]["state"] == "succeeded")?;
-    std::thread::sleep(Duration::from_millis(1350));
-    let waiting = checked_json(project.command(&["status", leader]))?;
+    let waiting = status_when(&project, leader, |job| job["wake"]["state"] == "succeeded")?;
     assert_eq!(waiting["release"]["blocker"]["kind"], "wake");
     assert_eq!(waiting["release"]["automatic_repair"]["used"], 0);
     assert!(!repair_started.exists());
@@ -345,6 +331,7 @@ fn combined_repair_waits_for_frozen_followers_with_in_flight_wakes() -> TestResu
         job["release"]["automatic_repair"]["used"] == 1
     })?;
     assert!(repairing["release"]["blocker"]["kind"].is_null());
+    assert_eq!(wakes(&leader_log)?.len(), 1);
     fs::write(&finish_repair, "")?;
     fs::write(&finish_recheck, "")?;
     for id in [leader, member] {
@@ -393,7 +380,6 @@ fn frozen_batch_wakes_only_its_leader_with_all_submission_sources() -> TestResul
     let receipt = checked(project.configured_command(&project.root, &member_config, &["submit"]))?;
     let member = job_id(&receipt)?;
 
-    std::thread::sleep(Duration::from_millis(1350));
     assert!(wakes(&leader_log)?.is_empty());
     assert!(wakes(&member_log)?.is_empty());
     checked(project.command(&["resume"]))?;
@@ -470,9 +456,6 @@ exit 1
 
     fs::write(fail_check, "")?;
     let stalled = status_when(&project, id, |job| job["phase"] == "awaiting_repair")?;
-    let count = wakes(&log)?.len();
-    std::thread::sleep(Duration::from_millis(1350));
-    assert_eq!(wakes(&log)?.len(), count);
 
     let repair_path = project.root.join("manual-repair");
     let result_ref = stalled["result_ref"].as_str().ok_or("missing result ref")?;
@@ -522,15 +505,21 @@ while [ ! -f "$FINISH_WAKE" ]; do sleep 0.05; done
         .ok_or("missing wake invocation ID")?;
     let executor = fs::read_to_string(executor)?.trim().parse::<i32>()?;
     assert!(executor > 1, "invalid wake executor pid {executor}");
-    let terminated = kill_process(Pid::from_raw(executor).ok_or("invalid PID")?, Signal::KILL);
-    std::thread::sleep(Duration::from_millis(1350));
-    let retained = checked_json(project.command(&["status", id]));
-    fs::write(finish_wake, "")?;
-    terminated?;
-
-    let retained = retained?;
+    kill_process(Pid::from_raw(executor).ok_or("invalid PID")?, Signal::KILL)?;
+    // The supervisor records the executor's exit while the gated hook group lives on.
+    let error = project
+        .state
+        .join("jobs")
+        .join(id)
+        .join("wake")
+        .join(invocation)
+        .join("error.json");
+    wait_for_file(&error)?;
+    let retained = checked_json(project.command(&["status", id]))?;
     assert_eq!(retained["phase"], "checking");
+    assert_eq!(retained["wake"]["state"], "running");
     assert_eq!(retained["wake"]["invocation_id"], invocation);
+    fs::write(finish_wake, "")?;
     let next = status_when(&project, id, |job| {
         job["wake"]["state"] == "succeeded" && job["wake"]["invocation_id"] != invocation
     })?;

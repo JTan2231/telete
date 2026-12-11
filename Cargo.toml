@@ -13,9 +13,13 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# Enables an isolated scheduler for the CLI scenario suite.
+# Enables the isolated CLI scenario suite.
 [features]
 scenario-tests = []
+
+[[test]]
+name = "cli"
+required-features = ["scenario-tests"]
 
 [dependencies]
 anyhow = "1.0"

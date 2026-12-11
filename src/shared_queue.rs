@@ -1,12 +1,18 @@
 //! Coordinates execution order among repository workers in one OS account.
 
 use std::collections::BTreeSet;
+#[cfg(not(any(test, feature = "scenario-tests")))]
 use std::ffi::{CStr, OsStr};
-use std::fs::{self, OpenOptions};
+#[cfg(any(test, not(feature = "scenario-tests")))]
+use std::fs;
+use std::fs::OpenOptions;
 use std::io;
+#[cfg(not(any(test, feature = "scenario-tests")))]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+#[cfg(not(any(test, feature = "scenario-tests")))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -62,10 +68,13 @@ pub(crate) struct Slot {
 
 impl Queue {
     pub(crate) fn open(create: bool) -> Result<Option<Self>> {
-        #[cfg(feature = "scenario-tests")]
-        if let Some(root) = scenario_root() {
-            return Self::at(root, create);
+        #[cfg(test)]
+        {
+            // Unit tests inject their own scheduler through Queue::at.
+            ensure!(!create, "unit tests must supply a fixture scheduler");
+            Ok(None)
         }
+        #[cfg(not(test))]
         Self::at(account_directory()?.join("shared-queue"), create)
     }
 
@@ -269,18 +278,27 @@ pub(crate) fn observe() -> Result<Observation> {
 }
 
 pub(crate) fn catalog_directory() -> Result<PathBuf> {
-    #[cfg(feature = "scenario-tests")]
-    if let Some(root) = scenario_root() {
-        return Ok(root.join("catalog"));
-    }
     Ok(account_directory()?.join("queue-catalog"))
 }
 
-#[cfg(feature = "scenario-tests")]
-fn scenario_root() -> Option<PathBuf> {
-    std::env::var_os("TELETE_TEST_SHARED_QUEUE").map(PathBuf::from)
+#[cfg(any(test, feature = "scenario-tests"))]
+pub(crate) fn scenario_root() -> Result<PathBuf> {
+    let root = std::env::var_os("TELETE_TEST_ROOT")
+        .map(PathBuf::from)
+        .context("scenario executable requires TELETE_TEST_ROOT")?;
+    ensure!(
+        paths::private_directory_exists(&root)? && root.canonicalize()? == root,
+        "TELETE_TEST_ROOT must name an existing canonical private directory"
+    );
+    Ok(root)
 }
 
+#[cfg(any(test, feature = "scenario-tests"))]
+fn account_directory() -> Result<PathBuf> {
+    scenario_root()
+}
+
+#[cfg(not(any(test, feature = "scenario-tests")))]
 fn account_directory() -> Result<PathBuf> {
     Ok(account_home()?.join("Library/Application Support/Telete"))
 }
@@ -323,6 +341,7 @@ fn stopped(holder: &Holder, caller: &Paths) -> Result<bool> {
     broker::slot_stopped(&Paths::discovery(holder.root.clone()))
 }
 
+#[cfg(not(any(test, feature = "scenario-tests")))]
 #[allow(unsafe_code)]
 fn account_home() -> Result<PathBuf> {
     let uid = rustix::process::getuid().as_raw();
@@ -372,8 +391,8 @@ mod tests {
 
     #[test]
     fn oldest_eligible_repository_has_the_shared_slot() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let directory = crate::test_support::tempdir().unwrap();
+        let root = directory.path();
         let queue = Queue::at(root.join("shared"), true).unwrap().unwrap();
         let a = Paths::for_test(root.join("a")).unwrap();
         let b = Paths::for_test(root.join("b")).unwrap();
@@ -426,8 +445,8 @@ mod tests {
 
     #[test]
     fn observation_leaves_missing_shared_state_uncreated() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap().join("shared");
+        let directory = crate::test_support::tempdir().unwrap();
+        let root = directory.path().join("shared");
         assert!(Queue::at(root.clone(), false).unwrap().is_none());
         assert!(!root.exists());
         let queue = Queue::at(root.clone(), true).unwrap().unwrap();

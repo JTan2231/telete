@@ -327,7 +327,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn fixture() -> (tempfile::TempDir, Paths, CommandSpec) {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = crate::test_support::tempdir().unwrap();
         let paths = Paths::for_test(temporary.path().join("work")).unwrap();
         let spec = CommandSpec {
             program: "/usr/bin/true".into(),
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn a_completed_gate_joins_but_changed_command_cannot_reuse_identity() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = crate::test_support::tempdir().unwrap();
         let paths = Paths::for_test(temporary.path().join("work")).unwrap();
         let spec = CommandSpec {
             program: "/usr/bin/true".into(),
@@ -422,7 +422,7 @@ mod tests {
     }
     #[test]
     fn lost_gate_blocks_its_resource_slot() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = crate::test_support::tempdir().unwrap();
         let paths = Paths::for_test(temporary.path().join("work")).unwrap();
         let spec = CommandSpec {
             program: "/missing/command".into(),
@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn later_gate_reconciles_a_completed_child_before_reusing_the_slot() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = crate::test_support::tempdir().unwrap();
         let paths = Paths::for_test(temporary.path().join("work")).unwrap();
         let spec = CommandSpec {
             program: "/usr/bin/true".into(),

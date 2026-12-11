@@ -1604,7 +1604,7 @@ mod tests {
 
     #[test]
     fn created_store_is_private_ready_and_rejects_foreign_state() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let root = temporary.path().join("state");
         let config = fixture_config(&root);
         let store = Store::create(&root, &config)?;
@@ -1676,7 +1676,7 @@ mod tests {
 
     #[test]
     fn existing_binding_preserves_pause_and_rejects_different_repository() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let root = temporary.path().join("state");
         let config = fixture_config(&root);
         let store = Store::create(&root, &config)?;
@@ -1760,7 +1760,7 @@ mod tests {
 
     #[test]
     fn waiting_releases_release_the_slot_and_composition_claims_it() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let root = temporary.path().join("state");
         let store = Store::create(&root, &fixture_config(&root))?;
         let mut waiting = fixture_job(0)?;
@@ -1778,7 +1778,7 @@ mod tests {
 
     #[test]
     fn retired_batch_members_retain_source_and_shared_release_without_diagnostics() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let root = temporary.path().join("state");
         let store = Store::create(&root, &fixture_config(&root))?;
         let mut job = fixture_job(0)?;
@@ -1800,7 +1800,7 @@ mod tests {
 
     #[test]
     fn activity_reads_pre_wake_schema_three_records_without_updating_them() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let root = temporary.path().join("state");
         let config = fixture_config(&root);
         let store = Store::create(&root, &config)?;
@@ -1865,7 +1865,7 @@ mod tests {
 
     #[test]
     fn retired_runs_keep_only_the_latest_128_completion_signals() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let root = temporary.path().join("state");
         let store = Store::create(&root, &fixture_config(&root))?;
         for index in 0..130 {
@@ -1900,7 +1900,7 @@ mod tests {
 
     #[test]
     fn retirement_rejects_uncertain_and_stale_runs() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let root = temporary.path().join("state");
         let store = Store::create(&root, &fixture_config(&root))?;
         let mut job = store.insert(&fixture_job(0)?)?;
@@ -1922,7 +1922,7 @@ mod tests {
 
     #[test]
     fn probes_do_not_create_state_and_reject_legacy_or_incomplete_journals() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let root = temporary.path().join("state");
         assert!(probe_config(&root)?.is_none());
         assert!(!root.exists());
@@ -1940,7 +1940,7 @@ mod tests {
 
     #[test]
     fn atomic_state_does_not_follow_symbolic_files() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = crate::test_support::tempdir()?;
         let root = temporary.path().join("state");
         private_directory(&root)?;
         let outside = temporary.path().join("outside");

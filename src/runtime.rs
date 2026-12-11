@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(any(test, not(feature = "scenario-tests")))]
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -42,12 +43,17 @@ fn spawn(paths: &Paths, command: &str, log_name: &str) -> Result<Child> {
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
     if command == "internal-supervise" {
+        #[cfg(all(feature = "scenario-tests", not(test)))]
+        return crate::scenario_process::spawn(&crate::shared_queue::scenario_root()?, child)
+            .with_context(|| format!("start {command}"));
+        #[cfg(any(test, not(feature = "scenario-tests")))]
         detach(&mut child);
     }
     child.spawn().with_context(|| format!("start {command}"))
 }
 
 #[allow(unsafe_code)]
+#[cfg(any(test, not(feature = "scenario-tests")))]
 fn detach(command: &mut Command) {
     // SAFETY: setsid is async-signal-safe, and this hook performs no allocation
     // or locking. Detach before exec so no terminal signal can reach an

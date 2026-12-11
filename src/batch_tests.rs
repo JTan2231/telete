@@ -799,8 +799,8 @@ fn release_batch_reports_the_active_job_ahead_of_a_ready_release() -> Result<()>
     batch_workflow(&mut project, &base);
     let a = batch_branch(&project, &base, "change-a")?;
     let b = batch_branch(&project, &base, "change-b")?;
-    let shared_dir = tempfile::tempdir()?;
-    let shared = Queue::at(shared_dir.path().canonicalize()?.join("shared"), true)?
+    let shared_dir = crate::test_support::tempdir()?;
+    let shared = Queue::at(shared_dir.path().join("shared"), true)?
         .context("test shared queue")?;
     let paths = select(&project, true)?;
     let submit = |commit: &CommitId, workflow: Workflow| {

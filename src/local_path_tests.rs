@@ -1,9 +1,9 @@
 // Included in paths::tests to exercise private queue state selection.
 
 fn path_fixture() -> Result<(tempfile::TempDir, PathBuf)> {
-    let directory = tempfile::tempdir()?;
-    let base = fs::canonicalize(directory.path())?;
-    Ok((directory, base.join("state")))
+    let directory = crate::test_support::tempdir()?;
+    let state = directory.path().join("state");
+    Ok((directory, state))
 }
 
 fn retain_config(root: &Path, state_root: &Path) -> Result<()> {
