@@ -1,8 +1,6 @@
 //! Read and project retained activity without opening a writable queue.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
@@ -10,7 +8,7 @@ use serde::Serialize;
 
 use crate::manager::{self, ActionKind, ActivityAction, ActivityReasons, WaitReason};
 use crate::model::{CommitId, JobId};
-use crate::paths::{self, Paths};
+use crate::paths::Paths;
 use crate::repository_queue::ActivityQueue;
 use crate::shared_queue::Holder;
 use crate::store::{
@@ -303,10 +301,6 @@ fn diagnostic_path(
     if operation.is_none() && job.phase != Phase::Failed {
         return None;
     }
-    let directory = paths.job(&job.id.0);
-    if !paths::private_directory_exists(&directory).unwrap_or(false) {
-        return None;
-    }
     // A terminal result can write its log before a source finalization error
     // stops the job with no appended StageRun.
     let finalization_log = (job.phase == Phase::Failed && job.operation.is_none())
@@ -315,14 +309,7 @@ fn diagnostic_path(
         .as_deref()
         .into_iter()
         .chain(operation.map(|operation| operation.id.as_str()))
-        .map(|id| directory.join(format!("{id}.log")))
-        .find(|path| {
-            fs::symlink_metadata(path).is_ok_and(|metadata| {
-                metadata.is_file()
-                    && metadata.uid() == rustix::process::getuid().as_raw()
-                    && metadata.mode() & 0o777 == 0o600
-            })
-        })
+        .find_map(|id| paths.diagnostic_path(&job.id.0, id))
 }
 
 #[derive(Clone, Copy)]

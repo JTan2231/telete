@@ -1,6 +1,9 @@
 //! Current command selection and reconciliation; recovery never launches work.
 
-use super::{Context, Job, Phase, Result, StageRun, Worker, bail, ensure, fs, json, store};
+use super::{
+    CommitId, Context, Job, Paths, Phase, Result, StageRun, Value, Worker, bail, ensure, fs, json,
+    store,
+};
 use crate::{broker, git, invocation, process::CommandSpec, workflow::WorkflowCommand};
 use store::{RepairUnavailable, SelectedCommand, StageAttempt, StageOutcome};
 
@@ -39,20 +42,19 @@ fn selected_command<'a>(
     Ok((job.workflow.command(stage)?, None))
 }
 
-fn repair_diagnostics(job: &Job, stage: &str) -> Result<String> {
-    let failed = job
-        .runs
+fn repair_failures<'a>(
+    job: &Job,
+    stage: &str,
+    preceding: &'a [StageRun],
+    commit: &CommitId,
+) -> Result<Vec<&'a StageRun>> {
+    let failed = preceding
         .last()
         .context("repair has no triggering failure")?;
     let matches_stage = match stage {
         "merge_repair" => failed.stage == "compose",
-        "release_repair" => {
-            failed.stage == "release_check" && failed.commit == *job.execution_commit()
-        }
-        _ => {
-            matches!(failed.stage.as_str(), "analyze" | "check")
-                && failed.commit == *job.effective_commit()
-        }
+        "release_repair" => failed.stage == "release_check" && failed.commit == *commit,
+        _ => matches!(failed.stage.as_str(), "analyze" | "check") && failed.commit == *commit,
     };
     ensure!(matches_stage, "repair does not match the failed stage");
     if stage == "repair"
@@ -60,26 +62,97 @@ fn repair_diagnostics(job: &Job, stage: &str) -> Result<String> {
         && let Some(attempt) = job.stage_attempt("analyze")
     {
         let runs = attempt
-            .runs(&job.runs)
+            .runs(preceding)
             .context("analysis attempt has no runs")?;
         ensure!(
             attempt.outcome == Some(StageOutcome::Failed)
-                && attempt.first_run.checked_add(attempt.settled) == Some(job.runs.len())
+                && attempt.first_run.checked_add(attempt.settled) == Some(preceding.len())
                 && runs
                     .iter()
-                    .all(|run| run.stage == "analyze" && run.commit == attempt.commit)
-                && runs.iter().any(ordinary_failure),
+                    .all(|run| run.stage == "analyze" && run.commit == attempt.commit),
             "repair does not match the failed analysis attempt"
         );
-        Ok(runs
-            .iter()
-            .filter(|run| ordinary_failure(run))
-            .map(|run| run.result.diagnostics())
-            .collect::<String>())
+        let findings: Vec<_> = runs.iter().filter(|run| ordinary_failure(run)).collect();
+        ensure!(!findings.is_empty(), "repair has no triggering failure");
+        Ok(findings)
     } else {
         ensure!(!failed.result.success(), "repair has no triggering failure");
-        Ok(failed.result.diagnostics())
+        Ok(vec![failed])
     }
+}
+
+fn repair_input(paths: &Paths, job: &Job, stage: &str) -> Result<Value> {
+    const HISTORY_LIMIT: usize = 4;
+    let (runs, limit) = if stage == "release_repair" {
+        let batch = job
+            .workflow
+            .batch
+            .as_ref()
+            .context("release has no batch")?;
+        (job.release_runs(), batch.max_auto_repairs)
+    } else {
+        (job.runs.as_slice(), job.workflow.max_auto_repairs)
+    };
+    // The current operation may already be admitted during recovery. Only
+    // settled runs precede it, even when an amendment keeps the same SHA.
+    let repairs = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, run)| run.stage == stage);
+    let settled = repairs.clone().count();
+    let omitted = settled.saturating_sub(HISTORY_LIMIT);
+    let directory = paths.job(&job.id.0);
+    let mut history = Vec::new();
+    for (attempt, (index, repair)) in repairs.enumerate().skip(omitted) {
+        let failed = repair_failures(job, stage, &runs[..index], &repair.commit)?;
+        let next = runs.get(index + 1).context("repair has no recheck")?;
+        let check = if stage == "release_repair" {
+            "release_check"
+        } else {
+            "check"
+        };
+        ensure!(
+            repair.result.success() && next.stage == check,
+            "repair does not match its recheck"
+        );
+        // The first recheck records both the script's commit and the actual
+        // source selected after any amendment.
+        let accepted = if stage == "repair" {
+            next.command
+                .context
+                .as_ref()
+                .and_then(|context| context.value["source"]["repaired_commit"].as_str())
+                .context("recheck has no accepted repair")?
+        } else {
+            &next.commit.0
+        };
+        let failures = failed
+            .iter()
+            .map(|run| {
+                let id = run
+                    .command
+                    .context
+                    .as_ref()
+                    .and_then(|context| context.value.get("command_id"));
+                json!({
+                    "operation":run.operation,
+                    "command_id":id,
+                    "diagnostic_path":directory.join(format!("{}.log", run.operation)),
+                })
+            })
+            .collect::<Vec<_>>();
+        history.push(json!({
+            "attempt":attempt + 1,
+            "stage":failed[0].stage,
+            "failures":failures,
+            "operation":repair.operation,
+            "output_directory":directory.join("outputs").join(&repair.operation),
+            "before_commit":repair.commit,
+            "accepted_commit":accepted,
+            "after_commit":next.commit,
+        }));
+    }
+    Ok(json!({"attempt":settled + 1, "limit":limit, "omitted":omitted, "history":history}))
 }
 
 impl Worker<'_> {
@@ -238,9 +311,15 @@ impl Worker<'_> {
                 .context("merge repair has no conflict")?;
             inputs["merge"] = json!(conflict);
         }
-        let stdin = matches!(stage, "repair" | "merge_repair" | "release_repair")
-            .then(|| repair_diagnostics(job, stage))
-            .transpose()?;
+        if matches!(stage, "repair" | "release_repair") {
+            inputs["repair"] = repair_input(self.paths, job, stage)?;
+        }
+        let stdin = if matches!(stage, "repair" | "merge_repair" | "release_repair") {
+            let failed = repair_failures(job, stage, &job.runs, job.execution_commit())?;
+            Some(failed.iter().map(|run| run.result.diagnostics()).collect())
+        } else {
+            None
+        };
         invocation::bind(
             self.paths,
             job,
@@ -296,7 +375,7 @@ impl Worker<'_> {
             invocation::directory(self.paths, job, &operation.name)?.join("request.json"),
         )?)?;
         ensure!(
-            serde_json::to_value(&saved)? == serde_json::to_value(&command)?,
+            invocation::matches(command, &saved)?,
             "workflow command differs from selected configuration"
         );
         let result = broker::completed(
@@ -375,12 +454,13 @@ impl Worker<'_> {
         let result_path = self.directory(job)?.join(format!("{operation}.json"));
         let command = self.workflow_command(job, stage, &operation)?;
         let request = invocation::directory(self.paths, job, &operation)?.join("request.json");
-        if request.exists() {
+        let command = if request.exists() {
             let saved: CommandSpec = serde_json::from_slice(&fs::read(&request)?)?;
             ensure!(
-                serde_json::to_value(saved)? == serde_json::to_value(&command)?,
+                invocation::matches(command, &saved)?,
                 "workflow invocation identity changed"
             );
+            saved
         } else {
             ensure!(
                 job.operation.is_none(),
@@ -400,7 +480,8 @@ impl Worker<'_> {
             }
             store::private_directory(&self.paths.job(&job.id.0).join("outputs").join(&operation))?;
             store::atomic_json(&request, &command)?;
-        }
+            command
+        };
         let _deployment = if stage == "deploy" {
             Some(store::lock(
                 &self.paths.root.join("deployments/deployment.lock"),

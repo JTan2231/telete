@@ -1209,6 +1209,8 @@ fn optional_wait_timeout_leaves_the_job_queued() -> TestResult {
     let observation: Value = serde_json::from_slice(&observed.stdout)?;
     assert_eq!(observation["observation"], "timeout");
     let status = checked_json(project.command(&["status", id]))?;
+    assert_eq!(observation["job"]["workflow"], status["workflow"]);
+    assert!(observation["job"]["workflow"]["check"].is_object());
     assert_eq!(status["phase"], "queued");
     assert_eq!(status["cancel_requested"], false);
     checked(project.command(&["resume"]))?;

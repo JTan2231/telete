@@ -48,6 +48,88 @@ fn failed_release(project: &Project, job: &str) -> TestResult<Value> {
 }
 
 #[test]
+fn job_summary_excludes_large_check_and_repair_streams() -> TestResult {
+    let mut sizes = Vec::new();
+    for bytes in [1, 2 * 1024 * 1024] {
+        let project = Project::new()?;
+        let mut workflow = batch_release_workflow(&project)?;
+        workflow["parameters"] = json!({"private": "parameter-secret"});
+        workflow["batch"]["check"] = json!([{
+            "id": "lint",
+            "program": "/usr/bin/python3",
+            "args": ["-c", format!("import sys; sys.stdout.write('x' * {bytes}); sys.exit(2)")],
+            "env": {"PRIVATE": "environment-secret"}
+        }]);
+        workflow["batch"]["max_auto_repairs"] = json!(3);
+        workflow["batch"]["repair"] = json!({
+            "program": "/bin/sh", "args": ["-c", "cat >&2; exit 7"]
+        });
+        configure(&project, &workflow)?;
+        let id = submit(&project, &change(&project, "change")?)?;
+        let waited = failed_release(&project, &id)?;
+        wait_for_worker_ownership(&project.state, false)?;
+        let text = checked(project.command(&["status", &id, "--summary"]))?;
+        sizes.push(text.len());
+        assert!(text.len() < 32 * 1024);
+        assert!(!text.contains("parameter-secret"));
+        assert!(!text.contains("environment-secret"));
+        let summary: Value = serde_json::from_str(&text)?;
+        assert!(summary.get("workflow").is_none());
+        assert!(summary.get("batch").is_none());
+        let detail = checked_json(project.command(&["status", &id]))?;
+        for key in [
+            "id",
+            "phase",
+            "commit",
+            "release_commit",
+            "stages",
+            "release",
+        ] {
+            assert_eq!(summary[key], detail[key], "{key}");
+        }
+        assert_eq!(summary["release"]["automatic_repair"]["used"], 1);
+        assert_eq!(summary["release"]["automatic_repair"]["limit"], 3);
+        assert_eq!(summary["release"]["next_action"], "retry");
+        assert_eq!(summary["release"]["failure"]["stage"], "release_repair");
+        let runs = summary["runs"].as_array().ok_or("missing summary runs")?;
+        let full = detail["runs"].as_array().ok_or("missing detailed runs")?;
+        assert_eq!(runs.len(), full.len());
+        for (run, expected) in runs.iter().zip(full) {
+            for key in ["stage", "operation", "stamp", "commit"] {
+                assert_eq!(run[key], expected[key], "{key}");
+            }
+            assert_eq!(run["result"]["exit_code"], expected["result"]["exit_code"]);
+            assert_eq!(run["result"]["timed_out"], false);
+            assert!(run.get("command").is_none());
+            assert!(run["result"].get("stdout").is_none());
+            assert!(run["result"].get("stderr").is_none());
+        }
+        let check = runs.len() - 2;
+        let repair = check + 1;
+        assert_eq!(runs[check]["command_id"], "lint");
+        assert_eq!(runs[repair]["diagnostic_path"], summary["diagnostic_path"]);
+        assert_eq!(
+            summary["diagnostic_path"],
+            summary["release"]["failure"]["diagnostic_path"]
+        );
+        let output = "x".repeat(bytes);
+        for index in [check, repair] {
+            let log = runs[index]["diagnostic_path"]
+                .as_str()
+                .ok_or("missing run log")?;
+            assert_eq!(fs::read_to_string(log)?, output);
+        }
+        for job in [waited, detail] {
+            assert_eq!(job["runs"][check]["result"]["stdout"], output);
+            assert_eq!(job["runs"][repair]["command"]["stdin"], output);
+            assert_eq!(job["runs"][repair]["result"]["stderr"], output);
+        }
+    }
+    assert!(sizes[0].abs_diff(sizes[1]) < 128);
+    Ok(())
+}
+
+#[test]
 fn failed_deployment_preserves_the_previous_target_after_integration() -> TestResult {
     let project = Project::new()?;
     configure(&project, &release_workflow(&project)?)?;
@@ -96,6 +178,8 @@ fn concurrent_retries_from_both_members_deploy_one_frozen_release() -> TestResul
     assert_eq!(failed["release"]["failure"]["stage"], "release_check");
     assert_eq!(failed["release"]["members"], json!([first, second]));
     wait_for_worker_ownership(&project.state, false)?;
+    let summary = checked_json(project.command(&["status", &second, "--summary"]))?;
+    assert_eq!(summary["release"], failed["release"]);
     assert!(!project.root.join("deployments").exists());
     {
         let before = activity::records(&checked(project.command(&["activity"]))?)?;

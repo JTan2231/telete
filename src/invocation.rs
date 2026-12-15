@@ -20,6 +20,18 @@ pub(crate) fn directory(paths: &Paths, job: &Job, operation: &str) -> Result<Pat
     Ok(paths.job(&job.id.0).join("commands").join(operation))
 }
 
+/// A request written before repair history was available must keep its exact
+/// context. A present history always has to match the reconstructed one.
+pub(crate) fn matches(mut expected: CommandSpec, saved: &CommandSpec) -> Result<bool> {
+    if let (Some(old), Some(new)) = (&saved.context, &mut expected.context)
+        && old.value["inputs"].get("repair").is_none()
+        && let Some(inputs) = new.value["inputs"].as_object_mut()
+    {
+        inputs.remove("repair");
+    }
+    Ok(serde_json::to_value(expected)? == serde_json::to_value(saved)?)
+}
+
 pub(crate) fn bind(
     paths: &Paths,
     job: &Job,
@@ -46,8 +58,18 @@ pub(crate) fn bind(
     if let Some(commit) = &job.analyzed_commit {
         source["analyzed_commit"] = json!(commit);
     }
-    // Reconstruct a repair invocation with its original source during handoff recovery.
-    if let Some(commit) = job.accepted_repair() {
+    // During handoff the job can already name the next repair. Reconstruct
+    // this command's prior accepted identity from the triggering check.
+    if stage == "repair" && job.pending_repair().is_some() {
+        if let Some(commit) = job
+            .runs
+            .last()
+            .and_then(|run| run.command.context.as_ref())
+            .and_then(|context| context.value["source"].get("repaired_commit"))
+        {
+            source["repaired_commit"] = commit.clone();
+        }
+    } else if let Some(commit) = job.accepted_repair() {
         source["repaired_commit"] = json!(commit);
     }
     if let Some(release) = &job.release_id {

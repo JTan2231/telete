@@ -55,8 +55,12 @@ enum Command {
         #[arg(long)]
         follow: bool,
     },
+    /// Inspect the queue or one retained job.
     Status {
         job: Option<String>,
+        /// Report job progress and diagnostic paths without commands or captured streams.
+        #[arg(long, requires = "job")]
+        summary: bool,
     },
     /// Report queue activity as newline-delimited JSON.
     #[command(override_usage = "telete --config <FILE> activity --json [OPTIONS]")]
@@ -268,7 +272,9 @@ async fn execute(cli: Cli) -> Result<(serde_json::Value, i32)> {
             project.workflow,
             project.queue,
         ),
-        Command::Status { job } => manager::project_status(&paths, job.as_deref(), project.queue),
+        Command::Status { job, summary } => {
+            manager::project_status(&paths, job.as_deref(), project.queue, summary)
+        }
         Command::Wait { job, timeout } => return observe(&paths, &job, timeout).await,
         Command::Pause => manager::pause(&paths),
         Command::Resume => manager::resume(&paths),
@@ -356,6 +362,12 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
+    }
+
+    #[test]
+    fn summary_requires_a_job() {
+        assert!(Cli::try_parse_from(["telete", "status", "--summary"]).is_err());
+        assert!(Cli::try_parse_from(["telete", "--json", "status", "job", "--summary"]).is_ok());
     }
 
     #[test]

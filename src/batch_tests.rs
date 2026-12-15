@@ -1146,6 +1146,15 @@ if pathlib.Path('payload.txt').read_text() != 'done\n':
     assert_eq!(worker_once(&paths)?["phase"], "preparing");
     let recomposed = worker_once(&paths)?;
     assert_eq!(recomposed["phase"], "waiting_merge");
+    let repairs: Vec<_> = recomposed["runs"]
+        .as_array()
+        .context("release commands")?
+        .iter()
+        .filter(|run| run["stage"] == "release_repair")
+        .map(|run| &run["command"]["context"]["value"]["inputs"]["repair"])
+        .collect();
+    let first_attempt = json!({"attempt": 1, "limit": 1, "history": [], "omitted": 0});
+    assert_eq!(repairs, [&first_attempt, &first_attempt]);
     let candidate = CommitId::new(recomposed["release_commit"].as_str().context("new release")?)?;
     assert_ne!(waiting["release_commit"], candidate.0);
     batch_contains(&project.repo, &candidate, &advanced)?;

@@ -169,6 +169,7 @@ fn merge_repair(repo: &Repository) -> Result<()> {
     let head = repo.head()?.peel_to_commit()?;
     let member = repo.revparse_single("MERGE_HEAD")?.peel_to_commit()?;
     ensure!(context["stage"] == "merge_repair" && context["source"]["commit"] == merge["head"]);
+    ensure!(context["inputs"].get("repair").is_none());
     ensure!(merge["head"] == head.id().to_string() && merge["member"] == member.id().to_string());
     let mut diagnostics = String::new();
     io::stdin().read_to_string(&mut diagnostics)?;
@@ -238,6 +239,29 @@ fn fixture_workflow() -> Result<()> {
         "empty_compose" => write_composed_commit(&repo, &context()?),
         "merge_repair" => merge_repair(&repo),
         "repair" => repair(&repo),
+        "alternating_repair" => {
+            let context = context()?;
+            let history = context["inputs"]["repair"]["history"]
+                .as_array()
+                .context("missing repair history")?;
+            for prior in history {
+                let before = repo.revparse_single(field(prior, "before_commit")?)?;
+                let after = repo.revparse_single(field(prior, "after_commit")?)?;
+                ensure!(before.peel_to_tree()?.id() != after.peel_to_tree()?.id());
+                let log = field(&prior["failures"][0], "diagnostic_path")?;
+                ensure!(!fs::read(log)?.is_empty());
+            }
+            let mut diagnostic = String::new();
+            io::stdin().read_to_string(&mut diagnostic)?;
+            let replacement = match diagnostic.as_str() {
+                "default forbidden" => "no default\n",
+                "too many required" => "selected source\n",
+                _ => bail!("unexpected repair input {diagnostic:?}"),
+            };
+            fs::write("payload.txt", replacement)?;
+            record(&repo, &["payload.txt"], "Toggle default")?;
+            Ok(())
+        }
         "batch_deploy" => batch_deploy(&repo),
         "prepare_head" => append("PREPARED", &repo.head()?.peel_to_commit()?.id().to_string()),
         "deploy_head_failure" => {

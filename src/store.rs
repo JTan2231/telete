@@ -10,8 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::model::{CommitId, JobId};
+use crate::paths::Paths;
 use crate::workflow::{StageRun, Workflow};
 
 const SCHEMA: u32 = 3;
@@ -766,7 +768,7 @@ impl Job {
         value
     }
 
-    pub(crate) fn output(&self) -> Result<serde_json::Value> {
+    pub(crate) fn output(&self) -> Result<Value> {
         let mut value = serde_json::to_value(self)?;
         if let Some(fields) = value.as_object_mut() {
             fields.remove("submission_worktree");
@@ -775,6 +777,74 @@ impl Job {
         if self.resulting_commit.is_some() {
             value["result_ref"] = serde_json::json!(crate::git::result_ref(&self.id.0)?);
         }
+        self.with_stage_status(value)
+    }
+
+    pub(crate) fn summary(&self, paths: &Paths) -> Result<Value> {
+        // Project only metadata. Serializing the job first would copy every
+        // command, its context and its captured streams on every refresh.
+        let mut value = json!({
+            "id": self.id, "sequence": self.sequence, "revision": self.revision,
+            "created": self.created, "updated": self.updated, "phase": self.phase,
+            "cancel_requested": self.cancel_requested, "unresolved": self.unresolved,
+            "outcome": self.outcome, "outcome_message": self.outcome_message,
+            "last_error": self.last_error, "stopped_phase": self.stopped_phase,
+            "merge_requested": self.merge_requested, "merge_cleanup": self.merge_cleanup,
+            "change_base": self.change_base,
+            "operation": self.operation.as_ref().map(|op| json!({
+                "name": op.name, "phase": op.phase, "commit": op.commit, "started": op.started,
+            })),
+        });
+        let source = serde_json::to_value(ActivitySource::for_job(self)?)?;
+        for (key, field) in source.as_object().context("invalid source metadata")? {
+            value[key] = field.clone();
+        }
+        let mut runs = Vec::with_capacity(self.runs.len());
+        for run in &self.runs {
+            let result = &run.result;
+            let mut entry = json!({
+                "stage": run.stage, "operation": run.operation, "commit": run.commit,
+                "stamp": run.stamp,
+                "command_id": run.command.context.as_ref()
+                    .and_then(|context| context.value["command_id"].as_str()),
+                "result": {
+                    "exit_code": result.exit_code, "signal": result.signal,
+                    "timed_out": result.timed_out, "start_error": result.start_error,
+                    "output_error": result.output_error,
+                },
+            });
+            if let Some(log) = paths.diagnostic_path(&self.id.0, &run.operation) {
+                entry["diagnostic_path"] = json!(log);
+            }
+            runs.push(entry);
+        }
+        value["runs"] = Value::Array(runs);
+        if matches!(self.phase, Phase::Failed | Phase::AwaitingRepair)
+            && let Some(log) = self.stopped_diagnostic(paths)
+        {
+            value["diagnostic_path"] = json!(log);
+        }
+        self.with_stage_status(value)
+    }
+
+    pub(crate) fn stopped_diagnostic(&self, paths: &Paths) -> Option<PathBuf> {
+        let stage = self.stopped_phase.unwrap_or(self.phase).stage();
+        // Finalization may fail after writing the log but before appending the run.
+        if self.phase == Phase::Failed
+            && let Some(log) = paths.diagnostic_path(&self.id.0, &self.next_stage_operation(stage))
+        {
+            return Some(log);
+        }
+        let run = self
+            .runs
+            .iter()
+            .rev()
+            .take_while(|run| run.stage == stage)
+            .find(|run| self.phase != Phase::AwaitingRepair || !run.result.success())?;
+        paths.diagnostic_path(&self.id.0, &run.operation)
+    }
+
+    fn with_stage_status(&self, mut value: Value) -> Result<Value> {
         if !self.workflow.combined_release()
             && self.recheck.is_none()
             && (self.workflow.analyze.is_some() || self.workflow.repair.is_some())
@@ -1138,6 +1208,12 @@ impl Store {
         let result = read()?;
         transaction.commit()?;
         Ok(result)
+    }
+
+    pub(crate) fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
     pub(crate) fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {

@@ -181,7 +181,7 @@ A second JSON result reports that observation.
 Press Ctrl-C to stop following without cancelling the job.
 Closing the observing terminal does not stop the managed worker.
 .TP
-.B status \fR[\fIjob\fR]
+.B status \fR[\fIjob\fR [\fB\-\-summary\fR]]
 Display the repository queue, active job, retained failure, settled-job markers,
 operator pause, and maintenance owners.
 Queue status reports
@@ -198,6 +198,21 @@ is true when this repository has eligible work and another repository holds
 the slot.
 With a job ID, display its retained result and, for a batched job, the shared
 release state. Retained details include the latest wake result when available.
+Use
+.B status \fIjob\fB \-\-summary
+for polling. It requires a job ID and reports source commits, stage and run
+outcomes, timestamps, operations, repair budgets and shared release actions.
+It omits workflow and command definitions, invocation context, parameters,
+environment and captured streams.
+Read a retained run's
+.B diagnostic_path
+or a shared failure's
+.B release.failure.diagnostic_path
+when collecting evidence. Cleanup can remove these files.
+Omit
+.B \-\-summary
+to inspect retained commands and separate streams.
+Both forms use the same completion markers after cleanup.
 Queue-wide status lists shared release summaries under
 .BR releases .
 An unavailable or pruned job is an operation error.
@@ -941,6 +956,15 @@ available; otherwise null.
 .B inputs.batch
 The release base and ordered member identities for batched release commands.
 See BATCHED DEPLOYMENTS.
+.TP
+.B inputs.repair
+Present during automatic job and combined release repairs.
+The one-based attempt and frozen limit apply to the job or current composition.
+The history array lists the four most recent accepted automatic repairs in
+execution order. The omitted count gives the number of older attempts.
+Each entry identifies the triggering stage, failed commands and diagnostic
+paths, repair operation and output directory, and the failed, accepted and
+rechecked commits. Standard input still carries only the current findings.
 .TP
 .B inputs.merge
 Present during merge repair. The head field contains the pre-merge HEAD commit

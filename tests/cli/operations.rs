@@ -35,6 +35,7 @@ fn analysis_findings_allow_other_work_before_a_committed_repair() -> TestResult 
     assert_eq!(values[1]["observation"], "terminal");
     assert_eq!(values[1]["job"]["id"], id);
     assert_eq!(values[1]["job"]["phase"], "awaiting_repair");
+    assert_eq!(values[1]["job"]["runs"][0]["result"]["stderr"], "finding\n");
 
     let other = checked_json(project.command(&["submit"]))?;
     let other_id = other["id"].as_str().ok_or("missing other submission ID")?;
@@ -44,6 +45,22 @@ fn analysis_findings_allow_other_work_before_a_committed_repair() -> TestResult 
     assert_eq!(waiting["phase"], "awaiting_repair");
     assert_eq!(waiting["analyzed_commit"], project.commit);
     assert_eq!(waiting["runs"][0]["result"]["stderr"], "finding\n");
+    let summary = checked_json(project.command(&["status", id, "--summary"]))?;
+    for key in [
+        "phase",
+        "analyzed_commit",
+        "automatic_repair",
+        "stages",
+        "next_action",
+    ] {
+        assert_eq!(summary[key], waiting[key], "{key}");
+    }
+    assert_eq!(summary["next_action"], "repair");
+    let log = summary["diagnostic_path"]
+        .as_str()
+        .ok_or("missing analysis log")?;
+    assert_eq!(fs::read_to_string(log)?, "finding\n");
+    assert_eq!(summary["runs"][0]["diagnostic_path"], log);
 
     let rejected = bounded_output(spawn(project.command(&["repair", id]))?)?;
     assert_eq!(rejected.status.code(), Some(1));
@@ -63,6 +80,12 @@ fn analysis_findings_allow_other_work_before_a_committed_repair() -> TestResult 
     assert_eq!(finished["job"]["analyzed_commit"], project.commit);
     assert_eq!(finished["job"]["repaired_commit"], repair);
     assert_eq!(finished["job"]["resulting_commit"], repair);
+    wait_for_worker_ownership(&project.state, false)?;
+    let summary = checked_json(project.command(&["status", id, "--summary"]))?;
+    assert_eq!(summary["phase"], "succeeded");
+    assert_eq!(summary["repaired_commit"], repair);
+    assert!(summary.get("runs").is_none());
+    assert!(summary.get("diagnostic_path").is_none());
     assert_eq!(fs::read_to_string(&audit)?, "analyze\ncheck\ncorrected\n");
     Ok(())
 }

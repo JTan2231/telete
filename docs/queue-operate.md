@@ -134,6 +134,38 @@ If the binding survives but its runtime directory or queue database is missing,
 restore that operational state before continuing. Telete refuses to create an
 empty replacement queue behind an existing binding.
 
+## Poll one job
+
+```sh
+telete --config telete.json --json status JOB --summary
+```
+
+Use this command for routine refreshes. It requires a job ID and reads the
+same queue state as `status JOB`. For a live or retained job, it reports the
+phase, source commits, timestamps, current operation, stages, repair budgets
+and available actions. A batched job includes the shared `release` with its
+members, blocker, failure and next action when applicable.
+
+Each entry in `runs` identifies the stage, command ID when configured,
+operation, commit and start time (`stamp` in Unix seconds). Its `result` reports
+exit code, signal, timeout and any start or output collection error. The
+summary omits workflow definitions, command specifications, parameters,
+environment, invocation contexts and captured streams. Its size depends on
+the number of commands, runs and members, independently of log size.
+
+Read a run's `diagnostic_path` when collecting evidence. A failed job or a
+job awaiting repair can also report a top-level `diagnostic_path`. For a
+shared failure, use `release.failure.job` and `release.failure.diagnostic_path`.
+These private files can disappear during cleanup. Use `status JOB` without
+`--summary` for the retained command and separate streams. After cleanup,
+both forms return the same small completion marker and any shared release
+state. A pruned ID is an error.
+
+Clients that bundle Telete, including Principia, must update their bundled
+binary and opt into `--summary`. Read diagnostics while they are retained
+if the client needs to save excerpts. An absent stream in a summary says
+nothing about how much output the command produced.
+
 ## Report queue activity
 
 ```sh
@@ -564,13 +596,30 @@ receives the candidate as `source.commit` and the frozen `inputs.batch.members`
 list. Include any analysis, tests, or builds required to validate that candidate.
 Each command must preserve the selected commit and tracked source.
 
+To skip expensive builds after a lint failure, set `batch.check` to an
+ordered list. For example, use this fragment in the batch configuration.
+
+```json
+{
+  "check": [
+    {"id": "lint", "program": "ci/lint.sh"},
+    {"id": "build", "program": "ci/build.sh"}
+  ]
+}
+```
+
+The first failure stops the attempt. After a repair the fresh check starts
+with lint. If a single script runs both commands, that script controls
+whether a failed lint stops the build.
+
 When the check exits with an ordinary failure, Telete may run the configured
 `batch.repair` command at stage `release_repair` in the same checkout. Standard
 input contains that check's captured stdout followed by stderr. The repair
 must leave a clean tracked tree at detached HEAD with a new commit descended
 from the failed candidate. Telete retains that commit as the candidate and
 runs a fresh batch check with the preceding selection and any newly matched
-commands.
+commands. The repair command can inspect [prior attempts](#use-prior-repair-attempts)
+for this composition.
 
 `batch.max_auto_repairs` is a nonnegative integer that defaults to `1` and is
 frozen at submission. Set it to `0` to disable the combined repair command.
@@ -720,6 +769,51 @@ recorded automatic repair execution uses one attempt. Recovery reconciles the
 same execution and counts it once. Missing terminal evidence leaves it blocked.
 An eligible failure enters `awaiting_repair` when the hook is absent or the
 job has used all its attempts.
+
+### Use prior repair attempts
+
+For `repair` and `release_repair`, read `inputs.repair` from `TELETE_CONTEXT`.
+The one-based `attempt` counts the current invocation. The `limit` is frozen
+at submission. The `history` array lists up to four previous accepted automatic
+repairs, oldest first. The first attempt has an empty array. The `omitted`
+count gives the number of older attempts. Analysis and check failures share
+the job's history. Combined repairs start a new history with each composition.
+Merge conflict repairs use `inputs.merge` separately.
+
+Each entry records the prior `attempt`, triggering `stage`, repair `operation`
+and its private `output_directory`. The `failures` array gives each failed
+command's `operation`, `command_id` (null if unconfigured) and
+`diagnostic_path` in execution order. One analysis can have several findings.
+The `before_commit` is the failed source, `accepted_commit` is the tip supplied
+by the repair and `after_commit` is the effective source of the next check.
+An amendment can produce a different SHA or keep the original SHA. Use the
+operation IDs to distinguish attempts.
+
+For example, this Bash repair script passes earlier findings and edits to
+a project helper before the current diagnostics. The helper reads the report
+as data, resolves the constraints together and commits its changes.
+
+```bash
+set -euo pipefail
+{
+  while IFS= read -r entry; do
+    printf 'Earlier attempt %s\n' "$(jq -r .attempt <<<"$entry")"
+    while IFS= read -r log; do
+      cat "$log"
+      printf '\n'
+    done < <(jq -r '.failures[].diagnostic_path' <<<"$entry")
+    git diff --no-ext-diff "$(jq -r .before_commit <<<"$entry")" \
+      "$(jq -r .after_commit <<<"$entry")" --
+  done < <(jq -c '.inputs.repair.history[]' "$TELETE_CONTEXT")
+  printf 'Current findings\n'
+  cat
+} | ci/repair-and-commit.sh
+```
+
+Telete sends only the current diagnostics on standard input. The project
+decides which prior findings and edits to use. It can save a short note in
+`outputs.directory` for a later attempt. History references existing files
+and commits and adds no retention.
 
 ### Manual repair
 

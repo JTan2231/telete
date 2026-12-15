@@ -235,7 +235,13 @@ pub(crate) fn project_status(
     paths: &Paths,
     id: Option<&str>,
     selected: QueueMode,
+    summary: bool,
 ) -> Result<Value> {
+    if summary {
+        let id = id.context("summary requires a job")?;
+        let store = observation_store(paths)?;
+        return store.snapshot(|| read_job_status(paths, &store, id, |job| job.summary(paths)));
+    }
     let mut value = status(paths, id)?;
     if id.is_some() {
         return Ok(value);
@@ -275,56 +281,71 @@ pub(crate) fn project_status(
     Ok(value)
 }
 
+fn observation_store(paths: &Paths) -> Result<Store> {
+    ensure!(
+        store::probe_config(&paths.root)?.is_some(),
+        "no retained result for this job"
+    );
+    Ok(configured(paths)?.0)
+}
+
 fn job_status(paths: &Paths, store: &Store, id: &str) -> Result<Value> {
-    store.snapshot(|| {
-        let mut value = if let Some(completion) = store.completion(id)? {
-            completion
-        } else {
-            let job = store.job(id)?;
-            let mut value = job.output()?;
-            if job.automatic_repair_pending()
-                && !job.cancel_requested
-                && wake::has_running_hooks(paths, &store.jobs()?)
-            {
-                value["wait_reason"] = json!(wake::REPAIR_WAIT_REASON);
-            }
-            if job.release_id.is_none()
-                && let Some(wake) = wake::output(paths, &job)
-            {
-                value["wake"] = wake;
-            }
-            value
-        };
-        let Some(release) = value["release_id"].as_str() else {
-            return Ok(value);
-        };
-        let release = JobId::new(release)?;
-        let jobs = store.jobs()?;
-        if value["phase"] == "waiting_release"
-            && value["id"] != release.0
-            && let Some(leader) = jobs.iter().find(|job| job.id == release)
+    store.snapshot(|| read_job_status(paths, store, id, Job::output))
+}
+
+fn read_job_status(
+    paths: &Paths,
+    store: &Store,
+    id: &str,
+    project: impl FnOnce(&Job) -> Result<Value>,
+) -> Result<Value> {
+    let mut value = if let Some(completion) = store.completion(id)? {
+        completion
+    } else {
+        let job = store.job(id)?;
+        let mut value = project(&job)?;
+        if job.automatic_repair_pending()
+            && !job.cancel_requested
+            && wake::has_running_hooks(paths, &store.jobs()?)
         {
-            value["release_phase"] = json!(leader.phase);
-            if let Some(commit) = &leader.merged_commit {
-                value["merged_commit"] = json!(commit);
-            }
-            if leader.phase == Phase::WaitingMerge {
-                value["merge_requested"] = json!(leader.merge_requested);
-            }
+            value["wait_reason"] = json!(wake::REPAIR_WAIT_REASON);
         }
-        let completions = if jobs.iter().any(|job| job.id == release) {
-            Vec::new()
-        } else {
-            store.completion_list()?
-        };
-        value["release"] = release_report::output(paths, store, &jobs, &completions, &release)?;
-        if let Some(leader) = jobs.iter().find(|job| job.id == release)
-            && let Some(wake) = wake::output(paths, leader)
+        if job.release_id.is_none()
+            && let Some(wake) = wake::output(paths, &job)
         {
             value["wake"] = wake;
         }
-        Ok(value)
-    })
+        value
+    };
+    let Some(release) = value["release_id"].as_str() else {
+        return Ok(value);
+    };
+    let release = JobId::new(release)?;
+    let jobs = store.jobs()?;
+    if value["phase"] == "waiting_release"
+        && value["id"] != release.0
+        && let Some(leader) = jobs.iter().find(|job| job.id == release)
+    {
+        value["release_phase"] = json!(leader.phase);
+        if let Some(commit) = &leader.merged_commit {
+            value["merged_commit"] = json!(commit);
+        }
+        if leader.phase == Phase::WaitingMerge {
+            value["merge_requested"] = json!(leader.merge_requested);
+        }
+    }
+    let completions = if jobs.iter().any(|job| job.id == release) {
+        Vec::new()
+    } else {
+        store.completion_list()?
+    };
+    value["release"] = release_report::output(paths, store, &jobs, &completions, &release)?;
+    if let Some(leader) = jobs.iter().find(|job| job.id == release)
+        && let Some(wake) = wake::output(paths, leader)
+    {
+        value["wake"] = wake;
+    }
+    Ok(value)
 }
 
 pub(crate) fn status(paths: &Paths, id: Option<&str>) -> Result<Value> {
@@ -393,27 +414,52 @@ fn queue_status(paths: &Paths, store: &Store, config: &Config) -> Result<Value> 
 pub(crate) async fn wait(paths: &Paths, id: &str, timeout_seconds: Option<u64>) -> Result<Value> {
     ensure!(timeout_seconds != Some(0), "wait timeout must be positive");
     let started = Instant::now();
+    let store = observation_store(paths)?;
+    let mut previous = None;
     loop {
-        let value = status(paths, Some(id))?;
-        let phase = value["phase"].as_str().context("job has no phase")?;
-        let terminal = matches!(
-            phase,
-            "succeeded" | "failed" | "cancelled" | "blocked" | "awaiting_repair"
-        ) || matches!(
-            value["release"]["next_action"].as_str(),
-            Some("repair" | "recover" | "merge")
-        ) || ((phase == "waiting_merge"
-            || value["release_phase"] == "waiting_merge")
-            && value["merge_requested"] != true);
-        if terminal && value["release"]["blocker"]["kind"] != "settling" {
-            return Ok(json!({"observation":"terminal","job":value}));
-        }
-        if timeout_seconds.is_some_and(|seconds| started.elapsed() >= Duration::from_secs(seconds))
-        {
-            return Ok(json!({"observation":"timeout","job":value}));
+        // data_version changes when another connection commits. Read it before
+        // the snapshot so a concurrent change always gets another observation.
+        let version = store.data_version()?;
+        let expired = timeout_seconds
+            .is_some_and(|seconds| started.elapsed() >= Duration::from_secs(seconds));
+        if expired || previous != Some(version) {
+            previous = Some(version);
+            let result = store.snapshot(|| {
+                let state = read_job_status(paths, &store, id, |job| {
+                    Ok(json!({
+                        "id": job.id, "phase": job.phase, "release_id": job.release_id,
+                        "merge_requested": job.merge_requested,
+                    }))
+                })?;
+                let observation = if wait_complete(&state)? {
+                    "terminal"
+                } else if expired {
+                    "timeout"
+                } else {
+                    return Ok(None);
+                };
+                let value = read_job_status(paths, &store, id, Job::output)?;
+                Ok(Some(json!({"observation": observation, "job": value})))
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
+            }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+fn wait_complete(value: &Value) -> Result<bool> {
+    let phase = value["phase"].as_str().context("job has no phase")?;
+    let terminal = matches!(
+        phase,
+        "succeeded" | "failed" | "cancelled" | "blocked" | "awaiting_repair"
+    ) || matches!(
+        value["release"]["next_action"].as_str(),
+        Some("repair" | "recover" | "merge")
+    ) || ((phase == "waiting_merge" || value["release_phase"] == "waiting_merge")
+        && value["merge_requested"] != true);
+    Ok(terminal && value["release"]["blocker"]["kind"] != "settling")
 }
 
 pub(crate) fn pause(paths: &Paths) -> Result<Value> {

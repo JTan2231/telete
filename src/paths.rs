@@ -54,6 +54,19 @@ impl Paths {
     pub(crate) fn job(&self, id: &str) -> PathBuf {
         self.root.join("jobs").join(id)
     }
+
+    pub(crate) fn diagnostic_path(&self, job: &str, operation: &str) -> Option<PathBuf> {
+        let directory = self.job(job);
+        if operation.contains('/') || !private_directory_exists(&directory).unwrap_or(false) {
+            return None;
+        }
+        let path = directory.join(format!("{operation}.log"));
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        (metadata.is_file()
+            && metadata.uid() == rustix::process::getuid().as_raw()
+            && metadata.mode() & 0o777 == 0o600)
+            .then_some(path)
+    }
 }
 
 pub(crate) fn normalized_absolute(path: &Path) -> bool {

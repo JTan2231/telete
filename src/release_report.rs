@@ -215,18 +215,9 @@ pub(super) fn output(
     if let Some(failure) = report.failure
         && let Some(job) = jobs.iter().find(|job| job.id == failure.job)
         && stopped_stage(job) == failure.stage
+        && let Some(log) = job.stopped_diagnostic(paths)
     {
-        // Stage finalization can reject a known command result before the
-        // run is appended. Its already-written log uses the next run index.
-        let next = job.next_stage_operation(&failure.stage);
-        let last = job.runs.last().filter(|run| run.stage == failure.stage);
-        let log = std::iter::once(next.as_str())
-            .chain(last.map(|run| run.operation.as_str()))
-            .map(|operation| paths.job(&job.id.0).join(format!("{operation}.log")))
-            .find(|path| path.is_file());
-        if let Some(log) = log {
-            value["failure"]["diagnostic_path"] = json!(log);
-        }
+        value["failure"]["diagnostic_path"] = json!(log);
     }
     Ok(value)
 }

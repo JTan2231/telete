@@ -91,6 +91,15 @@ fn recover_waits_for_matching_terminal_evidence_without_replaying_the_check() ->
     );
     let status = checked_json(project.command(&["status", id]))?;
     assert_eq!(status["phase"], "blocked");
+    let summary = checked_json(project.command(&["status", id, "--summary"]))?;
+    assert_eq!(summary["phase"], "blocked");
+    assert_eq!(summary["unresolved"], true);
+    assert_eq!(summary["stages"], status["stages"]);
+    for key in ["name", "phase", "commit", "started"] {
+        assert_eq!(summary["operation"][key], status["operation"][key], "{key}");
+    }
+    assert_eq!(summary["operation"]["name"], "workflow-check-0");
+    assert!(summary.get("diagnostic_path").is_none());
     assert!(!prepared.exists());
 
     fs::rename(&delayed.held, &delayed.receipt)?;
